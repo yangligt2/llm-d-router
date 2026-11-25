@@ -2,7 +2,7 @@
 {{- define "llm-d-router.epp.flags" -}}
 {{- $epp := .Values.router.epp -}}
 {{- $flags := deepCopy ($epp.flags | default dict) -}}
-{{- range $key := list "ha-enable-leader-election" "allow-experimental-plugins" -}}
+{{- range $key := list "ha-enable-leader-election" "allow-experimental-plugins" "watch-config-file" -}}
   {{- if hasKey $flags $key -}}
     {{- $value := toString (index $flags $key) -}}
     {{- $trueValues := list "1" "t" "T" "true" "TRUE" "True" -}}
@@ -49,7 +49,32 @@
 {{- else if and (not (hasKey $flags "ha-enable-leader-election")) (not $autoscaling.enabled) (gt ($epp.replicas | int) 1) (not $gkePB.enabled) (not $priorityRouting) -}}
   {{- $_ := set $flags "ha-enable-leader-election" true -}}
 {{- end -}}
+{{- $configReload := $epp.configReload | default dict -}}
+{{- if and (hasKey $configReload "enabled") (not (kindIs "bool" $configReload.enabled)) -}}
+  {{- fail (printf "router.epp.configReload.enabled must be a boolean, got %T" $configReload.enabled) -}}
+{{- end -}}
+{{- if $configReload.enabled -}}
+  {{- if and (hasKey $flags "watch-config-file") (not (index $flags "watch-config-file")) -}}
+    {{- fail "router.epp.configReload.enabled conflicts with router.epp.flags.watch-config-file=false" -}}
+  {{- end -}}
+  {{- if hasKey $flags "config-text" -}}
+    {{- fail "router.epp.configReload.enabled cannot be combined with router.epp.flags.config-text" -}}
+  {{- end -}}
+  {{- $_ := set $flags "watch-config-file" true -}}
+{{- end -}}
+{{- if index $flags "watch-config-file" -}}
+  {{- range $vm := ($epp.volumeMounts | default list) -}}
+    {{- if and (eq ($vm.name | default "") "plugins-config-volume") (or (hasKey $vm "subPath") (hasKey $vm "subPathExpr")) -}}
+      {{- fail "watch-config-file cannot be used with subPath on plugins-config-volume: kubelet does not update subPath mounts" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- toYaml $flags -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.configReload.enabled" -}}
+{{- $flags := include "llm-d-router.epp.flags" . | fromYaml -}}
+{{- ternary "true" "false" (eq (index $flags "watch-config-file") true) -}}
 {{- end -}}
 
 {{/* A single fixed replica requires explicit active-active mode. */}}

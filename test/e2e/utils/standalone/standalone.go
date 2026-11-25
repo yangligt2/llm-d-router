@@ -80,6 +80,8 @@ type Config struct {
 	FailOpen                     *bool
 	HealthCheckInterval          string
 	HealthCheckNoTrafficInterval string
+	// ConfigReloadEnabled enables router.epp.configReload.enabled in rendered manifests.
+	ConfigReloadEnabled bool
 }
 
 // ProxyMode is the chart's router.proxy.mode.
@@ -202,12 +204,17 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	for i, port := range targetPorts {
 		ports[i] = map[string]int32{"number": port}
 	}
+	eppValues := map[string]any{
+		"image":               imageValues,
+		"replicas":            replicas,
+		"pluginsCustomConfig": map[string]string{"epp-config.yaml": plugins},
+	}
+	if cfg.ConfigReloadEnabled {
+		eppValues["configReload"] = map[string]any{"enabled": true}
+	}
 	routerValues := map[string]any{
 		"modelServers": map[string]any{"matchLabels": cfg.PodSelector, "targetPorts": ports},
-		"epp": map[string]any{
-			"image": imageValues, "replicas": replicas,
-			"pluginsCustomConfig": map[string]string{"epp-config.yaml": plugins},
-		},
+		"epp":          eppValues,
 	}
 	proxyValues := map[string]any{}
 	if cfg.ProxyMode != "" {

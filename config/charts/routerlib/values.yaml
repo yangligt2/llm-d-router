@@ -121,6 +121,10 @@ epp:
   env: []
   
   pluginsConfigFile: "default-plugins.yaml"
+  # Watch the mounted pluginsConfigFile and apply reloadable configuration
+  # changes in place without restarting EPP pods on ConfigMap updates.
+  configReload:
+    enabled: false
   # Structured EPP configuration rendered into pluginsConfigFile. Maps merge
   # across values files; lists are replaced according to Helm's merge rules.
   pluginsConfig: {}

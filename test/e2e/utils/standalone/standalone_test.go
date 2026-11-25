@@ -500,3 +500,54 @@ func TestStandalonePortForwardWaitsForExit(t *testing.T) {
 	close(exited)
 	<-closed
 }
+
+func TestStandaloneConfigReload(t *testing.T) {
+	image := "registry.example:5000/team/router:dev"
+	cfg := testConfig("e2e-reload", image)
+	cfg.ConfigReloadEnabled = true
+
+	router1, err := renderRouter(t.Context(), cfg, simpleConfig, 1, []int32{8000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	altPlugins := strings.Replace(simpleConfig, "weight: 2", "weight: 5", 1)
+	router2, err := renderRouter(t.Context(), cfg, altPlugins, 1, []int32{8000})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checksum := func(r *Router) (string, []string) {
+		for _, obj := range r.objects {
+			if obj.GetKind() == "Deployment" && obj.GetName() == eppName {
+				ann, _, _ := unstructured.NestedStringMap(obj.Object, "spec", "template", "metadata", "annotations")
+				containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+				var eppArgs []string
+				for _, raw := range containers {
+					cMap, _ := raw.(map[string]any)
+					if cMap["name"] == "epp" {
+						argsSlice, _, _ := unstructured.NestedStringSlice(cMap, "args")
+						eppArgs = argsSlice
+					}
+				}
+				return ann["checksum/config"], eppArgs
+			}
+		}
+		return "", nil
+	}
+
+	sum1, args1 := checksum(router1)
+	sum2, _ := checksum(router2)
+	if sum1 == "" || sum1 != sum2 {
+		t.Fatalf("reloadable plugin weight change altered checksum/config: %q vs %q", sum1, sum2)
+	}
+	foundWatch := false
+	for _, a := range args1 {
+		if a == "--watch-config-file=true" {
+			foundWatch = true
+			break
+		}
+	}
+	if !foundWatch {
+		t.Fatalf("expected --watch-config-file=true in EPP args, got %v", args1)
+	}
+}

@@ -800,16 +800,17 @@ Deprecation validations
 {{/*
 Annotations for the EPP pod template.
 
-The EPP parses its plugin configuration once at startup and never re-reads the
-mounted file, so a helm upgrade that touches only a ConfigMap has to change the
-pod template or the running pod keeps its old configuration. Hash the whole
-config partial rather than one ConfigMap: it renders the plugins, proxy and
-latency-predictor ConfigMaps. In service mode the latency-predictor ConfigMaps
-belong to the predictor Deployments, so they are left out and a
-predictor-only change does not restart EPP.
+When online config reload is disabled (default), the EPP reads its mounted
+plugin file once at startup, so checksum/config hashes the full rendered config
+bundle (leaving latency-predictor ConfigMaps out in predictor service mode).
+When online config reload is enabled, checksum/config hashes only startup-only
+EPP inputs plus proxy and sidecar predictor ConfigMaps so reloadable EPP
+ConfigMap updates apply in place without restarting EPP pods.
 */}}
 {{- define "llm-d-epp.podAnnotations" -}}
-{{- if eq (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
+{{- if eq (include "llm-d-router.epp.configReload.enabled" .) "true" -}}
+checksum/config: {{ include "llm-d-epp.bootstrap-config" . | sha256sum }}
+{{- else if eq (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
 checksum/config: {{ include "llm-d-epp.router-config" . | sha256sum }}
 {{- else -}}
 checksum/config: {{ include "llm-d-epp.config" . | sha256sum }}

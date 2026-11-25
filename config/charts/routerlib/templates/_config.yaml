@@ -209,3 +209,58 @@ data:
 {{- end }}
 ---
 {{- end -}}
+
+{{/*
+Bootstrap-only EPP configuration inputs hashed into checksum/config when online
+config reload is enabled. Reloadable EPP plugin, profile, flowControl,
+requestHandler, and dataLayer changes are excluded so ConfigMap updates apply
+in place without restarting EPP pods, while startup-only EPP fields, proxy
+ConfigMaps, and sidecar latency-predictor ConfigMaps still roll the Deployment.
+*/}}
+{{- define "llm-d-epp.bootstrap-config" -}}
+{{- $epp := .Values.router.epp -}}
+{{- $flags := include "llm-d-router.epp.flags" . | fromYaml -}}
+{{- $filename := $epp.pluginsConfigFile | default "default-plugins.yaml" -}}
+{{- $data := include "llm-d-epp.plugins-config-data" . -}}
+{{- $files := printf "%s\n" $data | fromYaml -}}
+{{- if ($epp.crossReplica | default dict).enabled -}}
+  {{- if hasKey $files $filename -}}
+    {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) -}}
+    {{- $_ := set $files $filename $config -}}
+  {{- end -}}
+{{- end -}}
+{{- $boot := dict "pluginsConfigFile" $filename "configFileFlag" (index $flags "config-file" | default "") "featureGatesFlag" (index $flags "feature-gates" | default "") -}}
+{{- if hasKey $files $filename -}}
+  {{- $activeRaw := index $files $filename -}}
+  {{- $activeCfg := $activeRaw | fromYaml -}}
+  {{- if or (not $activeCfg) (hasKey $activeCfg "Error") -}}
+    {{- $_ := set $boot "rawUnparsed" $activeRaw -}}
+  {{- else -}}
+    {{- $metrics := $activeCfg.metrics | default dict -}}
+    {{- $_ := set $boot "requestTPOTBuckets" ($metrics.requestTPOTBuckets | default list) -}}
+    {{- $_ := set $boot "requestITLBuckets" ($metrics.requestITLBuckets | default list) -}}
+    {{- $_ := set $boot "haPopulateNonLeaderDatastore" (has "haPopulateNonLeaderDatastore" ($activeCfg.featureGates | default list)) -}}
+    {{- $epDisc := dig "dataLayer" "discovery" "endpoints" dict $activeCfg -}}
+    {{- if $epDisc -}}
+      {{- $_ := set $boot "endpointDiscovery" $epDisc -}}
+      {{- $epRef := $epDisc.pluginRef | default "" -}}
+      {{- range $p := ($activeCfg.plugins | default list) -}}
+        {{- $pName := $p.name | default $p.type -}}
+        {{- if eq $pName $epRef -}}
+          {{- $_ := set $boot "endpointDiscoveryPlugin" $p -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{ $boot | toYaml }}
+---
+{{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
+{{- if and $proxy.enabled $proxy.configMap }}
+{{ include "llm-d-router.proxyConfigMapData" . }}
+{{- end }}
+---
+{{- if ne (include "llm-d-router.latencyPredictor.mode" .) "service" }}
+{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- end }}
+{{- end -}}

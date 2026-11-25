@@ -336,6 +336,7 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
 | `router.epp.lifecycle` | Container lifecycle for the EPP container, rendered verbatim. Unset or null keeps the default preStop sleep of 5 seconds rendered on Kubernetes >= 1.30; an empty map (`{}`) disables the hook and renders no lifecycle. | `null` |
 | `router.epp.resources` | EPP container resource requests and limits. `limits.memory` also sets the EPP's `GOMEMLIMIT`, unless `router.epp.env` sets `GOMEMLIMIT`. | `requests.cpu: "8"`, `requests.memory: 8Gi`, `limits.memory: 16Gi` |
 | `router.epp.pluginsConfigFile` | EPP plugins configuration file name. | `default-plugins.yaml` |
+| `router.epp.configReload.enabled` | Enable online EPP configuration reload (`--watch-config-file=true`) and omit reloadable EPP ConfigMap fields from the pod template `checksum/config` annotation so `helm upgrade` applies reloadable EPP configuration changes in place without restarting EPP pods. Startup-only EPP changes (`metrics` histogram buckets, `haPopulateNonLeaderDatastore`, `dataLayer.discovery.endpoints`, `pluginsConfigFile`) still update `checksum/config` and roll the Deployment. Incompatible with `subPath` overrides on `plugins-config-volume` and `flags.config-text`. | `false` |
 | `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
 | `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |

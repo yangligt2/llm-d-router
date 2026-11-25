@@ -288,6 +288,34 @@ Feature gates can also be set with the `--feature-gates` command line argument, 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These
  entries are applied after the configuration's own `featureGates` list, so they override it.
 
+### Online configuration reload
+
+Pass `--watch-config-file` alongside `--config-file` (or set `router.epp.configReload.enabled: true`
+in the Helm charts) to watch the configuration file and apply updates atomically in place without
+restarting the EPP process or interrupting in-flight streams:
+
+- Each open `ext_proc` stream pins one immutable configuration generation on its first message and
+  runs its request, scheduling, response, and reservation-release callbacks on that generation until
+  stream close. New streams acquire the newly committed generation after atomic pointer swap.
+- Stateful plugins (`inflight-load-producer`, prefix-cache producers, `session-state-producer`,
+  `latency-observer-producer-hub`, `disaggregatedset-rollout-screener`, `p2p-syncer`, `thunder-agent`,
+  affinity filters/scorers, `endpoint-health-filter`, `no-hit-lru-scorer`, `lora-residency-scorer`,
+  `concurrency-detector`, fairness policies) preserve their accumulated runtime state across
+  compatible parameter reloads and retire unreferenced state only after all pinned streams finish.
+- Flow control (`featureGates: ["flowControl"]`, `flowControl.*`, and `--objectives-file` in
+  file-discovery mode) and data layer sources, extractors, cross-replica syncers, and peer discovery
+  reconfigure in place.
+- When `--watch-config-file` is set and the target file does not yet exist in an existing parent
+  directory, the EPP boots with the built-in default configuration and applies the file once created.
+- Invalid or unready candidates are rejected before commit; the active generation continues serving,
+  `llm_d_epp_config_in_sync` drops to `0`, and `GET /debug/config` surfaces the failure reason (see
+  [metrics.md](./metrics.md) and [plugin_debug.md](./plugin_debug.md)).
+- Kubernetes ConfigMap volumes must be mounted as a directory (`/config`) without `subPath` so
+  kubelet's atomic symlink swap updates the watched directory.
+- Startup-only fields require a process restart and are rejected during online reload:
+  `metrics.requestTPOTBuckets`, `metrics.requestITLBuckets`, `featureGates: ["haPopulateNonLeaderDatastore"]`,
+  and `dataLayer.discovery.endpoints` (switching between Kubernetes discovery and file discovery).
+
 ### Default plugins
 
 The EPP injects these plugins when they are absent, so a configuration does not need to list them. Some

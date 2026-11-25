@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,11 +30,14 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/epp/server"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
+	"github.com/llm-d/llm-d-router/test/e2e/utils/metrics"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/standalone"
 )
 
@@ -387,6 +391,150 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 				status, respBody := doPostWithError("/v1/completions", body,
 					map[string]string{routing.PrefillEndpointHeader: unreachablePrefiller})
 				gomega.Expect(status).To(gomega.Equal(http.StatusOK), "response: %s", respBody)
+			}
+		})
+	}))
+
+	ginkgo.When("EPP plugin ConfigMap is updated online under continuous traffic", ginkgo.Ordered, testWrapper(func() {
+		ginkgo.It("should reload valid routing policy and reject invalid YAML with zero dropped requests or restarts", func() {
+			nsName := getNamespace()
+
+			createModelServersDecode(2)
+			cfg := standaloneConfig()
+			cfg.ConfigReloadEnabled = true
+			router := standalone.Create(cfg, simpleConfig, 1, 8000)
+
+			_, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
+			gomega.Expect(decodePods).Should(gomega.HaveLen(2))
+			canaryPodName := decodePods[0]
+
+			ginkgo.By("Labeling one decode pod with tier=canary")
+			gomega.Eventually(func() error {
+				pod := &corev1.Pod{}
+				if err := testConfig.K8sClient.Get(testConfig.Context, types.NamespacedName{Namespace: nsName, Name: canaryPodName}, pod); err != nil {
+					return err
+				}
+				if pod.Labels == nil {
+					pod.Labels = map[string]string{}
+				}
+				pod.Labels["tier"] = "canary"
+				return testConfig.K8sClient.Update(testConfig.Context, pod)
+			}, readyTimeout, time.Second).Should(gomega.Succeed())
+
+			eppPods := k8s.GetPods(testConfig, router.Selector, nsName)
+			gomega.Expect(eppPods).Should(gomega.HaveLen(1))
+			initialEPPPodUID := eppPods[0].UID
+			eppPodName := eppPods[0].Name
+
+			nudgeKubeletVolumeSync := func(step string) {
+				gomega.Eventually(func() error {
+					pod := &corev1.Pod{}
+					if err := testConfig.K8sClient.Get(testConfig.Context, types.NamespacedName{Namespace: nsName, Name: eppPodName}, pod); err != nil {
+						return err
+					}
+					if pod.Annotations == nil {
+						pod.Annotations = map[string]string{}
+					}
+					pod.Annotations["test.llm-d.ai/config-sync"] = step
+					return testConfig.K8sClient.Update(testConfig.Context, pod)
+				}, readyTimeout, time.Second).Should(gomega.Succeed())
+			}
+
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
+			debugConfigURL := fmt.Sprintf("http://localhost:%d/debug/config", getMetricsPort())
+
+			trafficCtx, stopTraffic := context.WithCancel(testConfig.Context)
+			var tc trafficCounter
+			var trafficWG sync.WaitGroup
+			trafficWG.Add(1)
+			go func() {
+				defer trafficWG.Done()
+				runTrafficLoop(trafficCtx, &tc)
+			}()
+			defer func() {
+				stopTraffic()
+				trafficWG.Wait()
+			}()
+
+			cmKey := types.NamespacedName{Namespace: nsName, Name: poolName + "-epp"}
+			canaryConfig := `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: canary-only
+  type: label-selector-filter
+  parameters:
+    matchLabels:
+      tier: canary
+- type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: canary-only
+  - pluginRef: max-score-picker
+`
+			ginkgo.By("Updating EPP ConfigMap online to route exclusively to tier=canary")
+			gomega.Eventually(func() error {
+				cm := &corev1.ConfigMap{}
+				if err := testConfig.K8sClient.Get(testConfig.Context, cmKey, cm); err != nil {
+					return err
+				}
+				cm.Data["epp-config.yaml"] = canaryConfig
+				return testConfig.K8sClient.Update(testConfig.Context, cm)
+			}, readyTimeout, time.Second).Should(gomega.Succeed())
+			nudgeKubeletVolumeSync("gen2")
+
+			ginkgo.By("Waiting for EPP active generation to advance to 2")
+			gomega.Eventually(func() int {
+				return metrics.GetCounterMetric(metricsURL, "llm_d_epp_config_active_generation", "")
+			}, 90*time.Second, time.Second).Should(gomega.Equal(2))
+
+			ginkgo.By("Verifying GET /debug/config reports generation 2 and inSync=true")
+			resp, err := disruptionClient.Get(debugConfigURL)
+			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+			defer func() { _ = resp.Body.Close() }()
+			gomega.Expect(resp.StatusCode).Should(gomega.Equal(http.StatusOK))
+			var debugState server.ConfigDebugSnapshot
+			gomega.Expect(json.NewDecoder(resp.Body).Decode(&debugState)).Should(gomega.Succeed())
+			gomega.Expect(debugState.Generation).Should(gomega.Equal(uint64(2)))
+			gomega.Expect(debugState.InSync).Should(gomega.BeTrue())
+			gomega.Expect(debugState.WatchEnabled).Should(gomega.BeTrue())
+
+			ginkgo.By("Verifying completions deterministically route to the canary pod")
+			for range 5 {
+				nsHdr, podHdr, compErr := tryCompletion(simplePrompt, simModelName)
+				gomega.Expect(compErr).ShouldNot(gomega.HaveOccurred())
+				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
+				gomega.Expect(podHdr).Should(gomega.Equal(canaryPodName))
+			}
+
+			ginkgo.By("Updating EPP ConfigMap with invalid YAML and verifying active generation 2 continues serving")
+			gomega.Eventually(func() error {
+				cm := &corev1.ConfigMap{}
+				if err := testConfig.K8sClient.Get(testConfig.Context, cmKey, cm); err != nil {
+					return err
+				}
+				cm.Data["epp-config.yaml"] = "apiVersion: [broken-yaml"
+				return testConfig.K8sClient.Update(testConfig.Context, cm)
+			}, readyTimeout, time.Second).Should(gomega.Succeed())
+			nudgeKubeletVolumeSync("invalid")
+
+			gomega.Eventually(func() int {
+				return metrics.GetCounterMetric(metricsURL, "llm_d_epp_config_in_sync", "")
+			}, 90*time.Second, time.Second).Should(gomega.Equal(0))
+			gomega.Expect(metrics.GetCounterMetric(metricsURL, "llm_d_epp_config_active_generation", "")).Should(gomega.Equal(2))
+
+			stopTraffic()
+			trafficWG.Wait()
+			gomega.Expect(tc.successes()).Should(gomega.BeNumerically(">", 5))
+			gomega.Expect(tc.failures()).Should(gomega.Equal(0))
+
+			ginkgo.By("Verifying EPP Pod was never restarted")
+			currentEPPPods := k8s.GetPods(testConfig, router.Selector, nsName)
+			gomega.Expect(currentEPPPods).Should(gomega.HaveLen(1))
+			gomega.Expect(currentEPPPods[0].UID).Should(gomega.Equal(initialEPPPodUID))
+			for _, cs := range currentEPPPods[0].Status.ContainerStatuses {
+				gomega.Expect(cs.RestartCount).Should(gomega.Equal(int32(0)))
 			}
 		})
 	}))

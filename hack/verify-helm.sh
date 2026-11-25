@@ -77,6 +77,7 @@ test_cases_llm_d_router_gateway["latency-predictor"]="--set router.latencyPredic
 test_cases_llm_d_router_gateway["latency-predictor-service"]="--set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service --set router.latencyPredictor.predictionServers.count=3 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
+test_cases_llm_d_router_gateway["config-reload"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.configReload.enabled=true"
 
 # Run the install command in case this script runs from a different bash
 # source (such as in the verify-all script)
@@ -1694,5 +1695,36 @@ blank_override_render="${TEMP_DIR}/blank-override-render.yaml"
 ${HELM} template blank ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set-string 'router.fullnameOverride= ' > "${blank_override_render}" || { echo "Helm template failed with a whitespace-only fullnameOverride"; exit 1; }
 if ! ${YQ} -N 'select(.kind == "Deployment") | .metadata.name' "${blank_override_render}" | grep -qx -- "blank-epp"; then
   echo "Whitespace-only router.fullnameOverride did not fall back to the release name"
+  exit 1
+fi
+
+echo "Verifying router.epp.configReload.enabled checksum and validation rules..."
+reload_checksum() {
+  ${HELM} template cr ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.configReload.enabled=true "$@" \
+    | ${YQ} -N 'select(.kind == "Deployment" and .metadata.name == "cr-epp") | .spec.template.metadata.annotations["checksum/config"]'
+}
+cr_base_sum=$(reload_checksum)
+cr_reloadable_sum=$(reload_checksum --set router.epp.metricsDataSource.path=/custom-metrics --set 'router.epp.parsers[0]=openai-parser')
+if [ -z "${cr_base_sum}" ] || [ "${cr_base_sum}" != "${cr_reloadable_sum}" ]; then
+  echo "configReload.enabled=true: reloadable EPP config changes altered checksum/config (${cr_base_sum} vs ${cr_reloadable_sum})"
+  exit 1
+fi
+cr_file_switch_sum=$(reload_checksum --set router.epp.pluginsConfigFile=payload-agnostic.yaml)
+if [ "${cr_base_sum}" == "${cr_file_switch_sum}" ]; then
+  echo "configReload.enabled=true: changing pluginsConfigFile did not alter checksum/config"
+  exit 1
+fi
+cr_buckets_sum=$(reload_checksum --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.apiVersion=llm-d.ai/v1 --set router.epp.pluginsConfig.kind=EndpointPickerConfig --set 'router.epp.pluginsConfig.metrics.requestTPOTBuckets[0]=0.01')
+cr_buckets_sum2=$(reload_checksum --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.apiVersion=llm-d.ai/v1 --set router.epp.pluginsConfig.kind=EndpointPickerConfig --set 'router.epp.pluginsConfig.metrics.requestTPOTBuckets[0]=0.02')
+if [ "${cr_buckets_sum}" == "${cr_buckets_sum2}" ]; then
+  echo "configReload.enabled=true: startup-only metrics.requestTPOTBuckets change did not alter checksum/config"
+  exit 1
+fi
+if ${HELM} template cr ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.configReload.enabled=true --set router.epp.flags.watch-config-file=false >/dev/null 2>&1; then
+  echo "configReload.enabled=true with flags.watch-config-file=false should fail"
+  exit 1
+fi
+if ${HELM} template cr ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.configReload.enabled=true --set 'router.epp.volumeMounts[0].name=plugins-config-volume' --set 'router.epp.volumeMounts[0].mountPath=/config/default-plugins.yaml' --set 'router.epp.volumeMounts[0].subPath=default-plugins.yaml' >/dev/null 2>&1; then
+  echo "configReload.enabled=true with subPath on plugins-config-volume should fail"
   exit 1
 fi
