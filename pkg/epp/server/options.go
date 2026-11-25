@@ -147,10 +147,11 @@ type Options struct {
 	//
 	// Configuration.
 	//
-	ConfigFile     string   // The path to the configuration file.
-	ConfigText     string   // The configuration specified as text, in lieu of a file.
-	ObjectivesFile string   // Objectives (name, priority) loaded in file-discovery mode.
-	FeatureGates   []string // Feature gates applied on top of the configuration's featureGates.
+	ConfigFile      string   // The path to the configuration file.
+	ConfigText      string   // The configuration specified as text, in lieu of a file.
+	WatchConfigFile bool     // Enables watching ConfigFile for online reload.
+	ObjectivesFile  string   // Objectives (name, priority) loaded in file-discovery mode.
+	FeatureGates    []string // Feature gates applied on top of the configuration's featureGates.
 
 	AllowExperimentalPlugins bool // Allows loading of experimental Alpha plugins.
 	ValidateConfig           bool // Validates the configuration and exits without starting the EPP.
@@ -296,6 +297,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Directory with tls.crt and tls.key for the metrics endpoint. Empty serves metrics over plain HTTP. Independent of --secure-serving and --cert-path, which apply to the serving listener.")
 	fs.StringVar(&opts.ConfigFile, "config-file", opts.ConfigFile, "The path to the configuration file.")
 	fs.StringVar(&opts.ConfigText, "config-text", opts.ConfigText, "The configuration specified as text, in lieu of a file.")
+	fs.BoolVar(&opts.WatchConfigFile, "watch-config-file", opts.WatchConfigFile,
+		"Enables watching --config-file and reloading online-reloadable configuration changes in place.")
 	fs.StringVar(&opts.ObjectivesFile, "objectives-file", opts.ObjectivesFile,
 		"YAML file of objectives (name, priority) loaded at startup. File-discovery mode only.")
 	fs.StringSliceVar(&opts.FeatureGates, "feature-gates", opts.FeatureGates,
@@ -472,6 +475,9 @@ func (opts *Options) Validate() error {
 
 	if opts.ConfigText != "" && opts.ConfigFile != "" {
 		return fmt.Errorf("both the %q and %q flags cannot be set at the same time", "config-file", "config-text")
+	}
+	if opts.WatchConfigFile && opts.ConfigFile == "" {
+		return fmt.Errorf("flag %q requires %q", "watch-config-file", "config-file")
 	}
 
 	if opts.MetricsClientCAFile != "" && opts.MetricsCertDir == "" {

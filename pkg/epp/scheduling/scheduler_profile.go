@@ -54,10 +54,17 @@ func NewSchedulerProfile() *SchedulerProfile {
 
 // SchedulerProfile provides a profile configuration for the scheduler which influence routing decisions.
 type SchedulerProfile struct {
-	name    string
-	filters []fwksched.Filter
-	scorers []*WeightedScorer
-	picker  fwksched.Picker
+	name          string
+	filters       []fwksched.Filter
+	scorers       []*WeightedScorer
+	picker        fwksched.Picker
+	scopeRegistry *datalayer.ScopeRegistry
+}
+
+// WithScopeRegistry sets the per-generation ScopeRegistry for this profile.
+func (p *SchedulerProfile) WithScopeRegistry(reg *datalayer.ScopeRegistry) *SchedulerProfile {
+	p.scopeRegistry = reg
+	return p
 }
 
 // WithName sets the profile name that labels the profile's scheduler metrics.
@@ -187,7 +194,7 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, request *fwksch
 		// plugin_data_scope_violations_total, which is where a misdeclared filter
 		// surfaces in production. Producers run under executePluginsAsDAG, which
 		// does fail the request on one.
-		scopedRequest, scoped, _ := datalayer.ScopeInvocation(logger, filterExtensionPoint, filter, request, filteredEndpoints)
+		scopedRequest, scoped, _ := p.scopeRegistry.ScopeInvocation(logger, filterExtensionPoint, filter, request, filteredEndpoints)
 		candidates := len(filteredEndpoints)
 		before := time.Now()
 		filteredEndpoints = datalayer.Unscope(filter.Filter(ctx, scopedRequest, scoped))
@@ -263,7 +270,7 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 		if verboseEnabled {
 			verbose.Info("Running scorer plugin", "plugin", typedName)
 		}
-		scores := runScorer(ctx, tracer, tracingActive, scorer, request, endpoints)
+		scores := runScorerWithScope(ctx, p.scopeRegistry, tracer, tracingActive, scorer, request, endpoints)
 		for endpoint, score := range scores { // weight is relative to the sum of weights
 			if debugEnabled {
 				debug.Info("Calculated score", "plugin", typedName, "endpoint", endpoint.GetMetadata().ID, "score", score)
@@ -290,6 +297,10 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, request *fwksch
 // no per-endpoint attribute keys, to keep span cardinality bounded. When
 // tracing is inactive no span or attribute work is performed.
 func runScorer(ctx context.Context, tracer trace.Tracer, tracingActive bool, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	return runScorerWithScope(ctx, nil, tracer, tracingActive, scorer, request, endpoints)
+}
+
+func runScorerWithScope(ctx context.Context, scopeReg *datalayer.ScopeRegistry, tracer trace.Tracer, tracingActive bool, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	typedName := scorer.TypedName()
 
 	// Scope against the wrapped plugin, not the WeightedScorer: the wrapper
@@ -297,7 +308,7 @@ func runScorer(ctx context.Context, tracer trace.Tracer, tracingActive bool, sco
 	// scoping the wrapper would hide every declaration the scorer makes.
 	logger := log.FromContext(ctx)
 	// violations dropped: Score has no error return, see runFilterPlugins
-	scopedRequest, scoped, _ := datalayer.ScopeInvocation(logger, scorerExtensionPoint, scorer.Scorer, request, endpoints)
+	scopedRequest, scoped, _ := scopeReg.ScopeInvocation(logger, scorerExtensionPoint, scorer.Scorer, request, endpoints)
 
 	if !tracingActive {
 		before := time.Now()
@@ -377,7 +388,7 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, request *fwksche
 	// is then restored in place, so ScoredCandidates and any target pointing
 	// into storage carry the underlying endpoint. Violations dropped: Pick has
 	// no error return, see runFilterPlugins.
-	scoped, _ := datalayer.Scope(logger, pickerExtensionPoint, p.picker, endpoints)
+	scoped, _ := p.scopeRegistry.Scope(logger, pickerExtensionPoint, p.picker, endpoints)
 	for i := range storage {
 		storage[i].Endpoint = scoped[i]
 	}

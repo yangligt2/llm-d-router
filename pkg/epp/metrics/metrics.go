@@ -139,6 +139,12 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(LlmdCrossReplicaLastPublishTimestamp)
 		metrics.Registry.MustRegister(LlmdCrossReplicaPublishCycleDuration)
 		metrics.Registry.MustRegister(llmdToolCallingFieldStatusTotal)
+		metrics.Registry.MustRegister(llmdConfigReloadTotal)
+		metrics.Registry.MustRegister(llmdConfigReloadDuration)
+		metrics.Registry.MustRegister(llmdConfigActiveGeneration)
+		metrics.Registry.MustRegister(llmdConfigInSync)
+		metrics.Registry.MustRegister(llmdConfigLastReloadSuccessTimestamp)
+		metrics.Registry.MustRegister(llmdConfigInfo)
 		for _, collector := range customCollectors {
 			metrics.Registry.MustRegister(collector)
 		}
@@ -207,6 +213,7 @@ func Reset() {
 	LlmdCrossReplicaLastPublishTimestamp.Reset()
 	LlmdCrossReplicaPublishCycleDuration.Reset()
 	llmdToolCallingFieldStatusTotal.Reset()
+	resetConfigReloadMetrics()
 }
 
 // RecordRequestCounter records the number of requests.

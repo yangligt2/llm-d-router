@@ -18,8 +18,10 @@ limitations under the License.
 package requestcontrol
 
 import (
+	"slices"
 	"sort"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -59,6 +61,37 @@ type Config struct {
 	// header with the agent identity into "<tenant>/<session>". Off by default:
 	// the fairness-ID header keys the flow on its own.
 	composeFairnessIDs bool
+
+	scopeRegistry *datalayer.ScopeRegistry
+}
+
+// WithScopeRegistry sets the per-generation ScopeRegistry used to confine
+// plugin attribute access.
+func (c *Config) WithScopeRegistry(reg *datalayer.ScopeRegistry) *Config {
+	c.scopeRegistry = reg
+	return c
+}
+
+// Clone returns a shallow copy of c with independent plugin slices so per-generation
+// builds never mutate programmatic base configurations.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return NewConfig()
+	}
+	return &Config{
+		requestHeaderPlugins:         slices.Clone(c.requestHeaderPlugins),
+		responders:                   slices.Clone(c.responders),
+		screeners:                    slices.Clone(c.screeners),
+		admissionPlugins:             slices.Clone(c.admissionPlugins),
+		requestHandlingDataProducers: slices.Clone(c.requestHandlingDataProducers),
+		dataProducerPlugins:          slices.Clone(c.dataProducerPlugins),
+		preRequestPlugins:            slices.Clone(c.preRequestPlugins),
+		responseReceivedPlugins:      slices.Clone(c.responseReceivedPlugins),
+		responseStreamingPlugins:     slices.Clone(c.responseStreamingPlugins),
+		propagatePriority:            c.propagatePriority,
+		composeFairnessIDs:           c.composeFairnessIDs,
+		scopeRegistry:                c.scopeRegistry,
+	}
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request

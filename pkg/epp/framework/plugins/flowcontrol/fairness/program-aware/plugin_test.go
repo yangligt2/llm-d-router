@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -585,4 +586,29 @@ func TestDataDependencies_TurnPriorityConsumesNamedSessionStateProducer(t *testi
 		producer.TypedName().String(),
 		fairness.TypedName().String(),
 	}, ordered)
+}
+
+func TestFactory_RepeatedMetricRegistrationIsIdempotent(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	handle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(reg))
+
+	first, err := ProgramAwarePluginFactory("first", decoder(`{"evictionTtlSeconds":0}`), handle)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+
+	second, err := ProgramAwarePluginFactory("second", decoder(`{"evictionTtlSeconds":0}`), handle)
+	require.NoError(t, err)
+	require.NotNil(t, second)
+
+	// Registering a distinct collector with an identical descriptor returns an error instead of panicking.
+	conflicting := prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: "llm_d_epp",
+		Name:      "program_aware_jains_fairness_index",
+		Help:      "conflict",
+	})
+	conflictReg := prometheus.NewRegistry()
+	require.NoError(t, conflictReg.Register(conflicting))
+	conflictHandle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(conflictReg))
+	_, err = ProgramAwarePluginFactory("conflict", decoder(`{"evictionTtlSeconds":0}`), conflictHandle)
+	require.Error(t, err)
 }

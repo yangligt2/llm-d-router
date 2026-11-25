@@ -125,20 +125,27 @@ func applyStaticDefaults(cfg *configapiv1.EndpointPickerConfig) {
 // It handles "System" defaults: logic that requires inspecting instantiated plugins (via the handle) to ensure the
 // system graph is complete.
 func applySystemDefaults(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle) error {
+	return applySystemDefaultsWithInstantiator(cfg, handle, defaultPluginInstantiator)
+}
+
+func applySystemDefaultsWithInstantiator(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, instantiator PluginInstantiator) error {
+	if instantiator == nil {
+		instantiator = defaultPluginInstantiator
+	}
 	allPlugins := handle.GetAllPluginsWithNames()
-	if err := ensureSchedulingLayer(cfg, handle, allPlugins); err != nil {
+	if err := ensureSchedulingLayerWith(cfg, handle, allPlugins, instantiator); err != nil {
 		return fmt.Errorf("failed to apply scheduling system defaults: %w", err)
 	}
-	if err := ensureFlowControlLayer(cfg, handle, allPlugins); err != nil {
+	if err := ensureFlowControlLayerWith(cfg, handle, allPlugins, instantiator); err != nil {
 		return fmt.Errorf("failed to apply flow control system defaults: %w", err)
 	}
-	if err := ensureParsers(cfg, handle, allPlugins); err != nil {
+	if err := ensureParsersWith(cfg, handle, allPlugins, instantiator); err != nil {
 		return fmt.Errorf("failed to apply parser defaults: %w", err)
 	}
-	if err := ensureSaturationDetector(cfg, handle, allPlugins); err != nil {
+	if err := ensureSaturationDetectorWith(cfg, handle, allPlugins, instantiator); err != nil {
 		return fmt.Errorf("failed to apply saturation detector defaults: %w", err)
 	}
-	if err := ensureDataLayer(cfg, handle, allPlugins); err != nil {
+	if err := ensureDataLayerWith(cfg, handle, allPlugins, instantiator); err != nil {
 		return fmt.Errorf("failed to apply data layer defaults: %w", err)
 	}
 	return nil
@@ -169,6 +176,15 @@ func ensureSchedulingLayer(
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
+	return ensureSchedulingLayerWith(cfg, handle, allPlugins, defaultPluginInstantiator)
+}
+
+func ensureSchedulingLayerWith(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	instantiator PluginInstantiator,
+) error {
 	if len(cfg.SchedulingProfiles) == 0 {
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
 		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins found.
@@ -191,7 +207,7 @@ func ensureSchedulingLayer(
 			}
 		}
 		if !hasHandler {
-			if err := registerDefaultPlugin(cfg, handle, single.SingleProfileHandlerType); err != nil {
+			if err := registerDefaultPlugin(cfg, handle, single.SingleProfileHandlerType, instantiator); err != nil {
 				return err
 			}
 		}
@@ -207,7 +223,7 @@ func ensureSchedulingLayer(
 	}
 
 	if maxScorePickerName == "" {
-		if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
+		if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType, instantiator); err != nil {
 			return err
 		}
 		maxScorePickerName = maxscore.MaxScorePickerType
@@ -240,23 +256,27 @@ func ensureSchedulingLayer(
 
 // ensureFlowControlLayer guarantees that the flow control subsystem is structurally complete.
 func ensureFlowControlLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
+	return ensureFlowControlLayerWith(cfg, handle, allPlugins, defaultPluginInstantiator)
+}
+
+func ensureFlowControlLayerWith(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin, instantiator PluginInstantiator) error {
 	if _, ok := allPlugins[registry.DefaultOrderingPolicyRef]; !ok {
-		if err := registerDefaultPlugin(cfg, handle, registry.DefaultOrderingPolicyRef); err != nil {
+		if err := registerDefaultPlugin(cfg, handle, registry.DefaultOrderingPolicyRef, instantiator); err != nil {
 			return err
 		}
 	}
 	if _, ok := allPlugins[registry.DefaultFairnessPolicyRef]; !ok {
-		if err := registerDefaultPlugin(cfg, handle, registry.DefaultFairnessPolicyRef); err != nil {
+		if err := registerDefaultPlugin(cfg, handle, registry.DefaultFairnessPolicyRef, instantiator); err != nil {
 			return err
 		}
 	}
 	if _, ok := allPlugins[registry.DefaultUsageLimitPolicyRef]; !ok {
-		if err := registerDefaultPlugin(cfg, handle, registry.DefaultUsageLimitPolicyRef); err != nil {
+		if err := registerDefaultPlugin(cfg, handle, registry.DefaultUsageLimitPolicyRef, instantiator); err != nil {
 			return err
 		}
 	}
 	if _, ok := allPlugins[registry.DefaultBandSelectionPolicyRef]; !ok {
-		if err := registerDefaultPlugin(cfg, handle, registry.DefaultBandSelectionPolicyRef); err != nil {
+		if err := registerDefaultPlugin(cfg, handle, registry.DefaultBandSelectionPolicyRef, instantiator); err != nil {
 			return err
 		}
 	}
@@ -274,6 +294,15 @@ func ensureParsers(
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
+	return ensureParsersWith(cfg, handle, allPlugins, defaultPluginInstantiator)
+}
+
+func ensureParsersWith(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	instantiator PluginInstantiator,
+) error {
 	if cfg.RequestHandler == nil {
 		cfg.RequestHandler = &configapiv1.RequestHandlerConfig{}
 	}
@@ -288,7 +317,7 @@ func ensureParsers(
 	}
 	for _, pc := range cfg.RequestHandler.Parsers {
 		if _, ok := allPlugins[pc.PluginRef]; !ok {
-			if err := registerDefaultPlugin(cfg, handle, pc.PluginRef); err != nil {
+			if err := registerDefaultPlugin(cfg, handle, pc.PluginRef, instantiator); err != nil {
 				return err
 			}
 		}
@@ -302,6 +331,15 @@ func ensureSaturationDetector(
 	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
+) error {
+	return ensureSaturationDetectorWith(cfg, handle, allPlugins, defaultPluginInstantiator)
+}
+
+func ensureSaturationDetectorWith(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	instantiator PluginInstantiator,
 ) error {
 	if cfg.FlowControl == nil {
 		cfg.FlowControl = &configapiv1.FlowControlConfig{}
@@ -319,7 +357,7 @@ func ensureSaturationDetector(
 
 	if sdConfig.PluginRef == utilization.UtilizationDetectorType {
 		if _, ok := allPlugins[sdConfig.PluginRef]; !ok {
-			if err := registerDefaultPlugin(cfg, handle, utilization.UtilizationDetectorType); err != nil {
+			if err := registerDefaultPlugin(cfg, handle, utilization.UtilizationDetectorType, instantiator); err != nil {
 				return err
 			}
 		}
@@ -352,6 +390,10 @@ func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRe
 // Unlike other ensureXxx functions, it checks for explicit opt-out via InjectDefaults and avoids
 // double-injection when the metrics source is already present in a user-supplied config.
 func ensureDataLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
+	return ensureDataLayerWith(cfg, handle, allPlugins, defaultPluginInstantiator)
+}
+
+func ensureDataLayerWith(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin, instantiator PluginInstantiator) error {
 	if cfg.DataLayer != nil && cfg.DataLayer.InjectDefaults != nil && !*cfg.DataLayer.InjectDefaults {
 		return nil
 	}
@@ -360,12 +402,12 @@ func ensureDataLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Han
 	}
 
 	if _, ok := allPlugins[sourcemetrics.MetricsDataSourceType]; !ok {
-		if err := registerDefaultPlugin(cfg, handle, sourcemetrics.MetricsDataSourceType); err != nil {
+		if err := registerDefaultPlugin(cfg, handle, sourcemetrics.MetricsDataSourceType, instantiator); err != nil {
 			return err
 		}
 	}
 	if _, ok := allPlugins[extractormetrics.MetricsExtractorType]; !ok {
-		if err := registerDefaultPlugin(cfg, handle, extractormetrics.MetricsExtractorType); err != nil {
+		if err := registerDefaultPlugin(cfg, handle, extractormetrics.MetricsExtractorType, instantiator); err != nil {
 			return err
 		}
 	}
@@ -398,14 +440,13 @@ func registerDefaultPlugin(
 	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
 	pluginType string,
+	instantiator PluginInstantiator,
 ) error {
-	name := pluginType
-	factory, ok := fwkplugin.Registry[pluginType]
-	if !ok {
-		return fmt.Errorf("plugin type '%s' not found in registry", pluginType)
+	if instantiator == nil {
+		instantiator = defaultPluginInstantiator
 	}
-
-	plugin, err := factory(name, nil, handle) // default plugins have no parameters
+	name := pluginType
+	plugin, err := instantiator(name, pluginType, nil, handle) // default plugins have no parameters
 	if err != nil {
 		return fmt.Errorf("failed to instantiate default plugin '%s': %w", name, err)
 	}

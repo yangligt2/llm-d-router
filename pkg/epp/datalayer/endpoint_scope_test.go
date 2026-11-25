@@ -18,6 +18,7 @@ package datalayer
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -324,4 +325,56 @@ func TestRegisterScopeSpecs_ReregistrationReplacesTheSpec(t *testing.T) {
 	require.Len(t, scoped, 1)
 	_, ok := scoped[0].Get(consumedKey)
 	assert.False(t, ok, "the registry must serve the last spec registered for a typed name")
+}
+
+func TestScopeRegistry_IsolatesGenerationsConcurrently(t *testing.T) {
+	gen1Plugin := &producerConsumerPlugin{}
+	gen1Plugin.name = "shared-typed-name"
+	gen1Plugin.produces = map[fwkplugin.DataKey]any{}
+	gen1Plugin.consumes = &fwkplugin.DataDependencies{Required: map[fwkplugin.DataKey]any{consumedKey: nil}}
+
+	gen2Plugin := &producerConsumerPlugin{}
+	gen2Plugin.name = "shared-typed-name"
+	gen2Plugin.produces = map[fwkplugin.DataKey]any{producedKey: nil}
+	gen2Plugin.consumes = &fwkplugin.DataDependencies{}
+
+	reg1 := NewScopeRegistry([]fwkplugin.Plugin{gen1Plugin})
+	reg2 := NewScopeRegistry([]fwkplugin.Plugin{gen2Plugin})
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			attrs := fwkdl.NewAttributes()
+			attrs.Put(consumedKey, cloneableStr("consumed-value"))
+			ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "ns", Name: "ep"}}, &fwkdl.Metrics{}, attrs)
+			req := &fwksched.InferenceRequest{}
+			req.PutAttribute(consumedKey, "req-consumed")
+			scopedReq, scopedEps, violations := reg1.ScopeInvocation(testLogger(), "Scorer", gen1Plugin, req, []fwksched.Endpoint{ep})
+			_, ok := scopedEps[0].Get(consumedKey)
+			assert.True(t, ok)
+			scopedEps[0].Put(producedKey, cloneableStr("rejected"))
+			assert.Error(t, violations.Write())
+			_, reqOk := scopedReq.GetAttribute(consumedKey)
+			assert.True(t, reqOk)
+		}()
+		go func() {
+			defer wg.Done()
+			attrs := fwkdl.NewAttributes()
+			attrs.Put(consumedKey, cloneableStr("consumed-value"))
+			ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "ns", Name: "ep"}}, &fwkdl.Metrics{}, attrs)
+			req := &fwksched.InferenceRequest{}
+			req.PutAttribute(consumedKey, "req-consumed")
+			scopedReq, scopedEps, violations := reg2.ScopeInvocation(testLogger(), "DataProducer", gen2Plugin, req, []fwksched.Endpoint{ep})
+			_, ok := scopedEps[0].Get(consumedKey)
+			assert.False(t, ok)
+			scopedEps[0].Put(producedKey, cloneableStr("accepted"))
+			scopedReq.PutAttribute(producedKey, "req-produced")
+			assert.NoError(t, violations.Write())
+			_, reqOk := scopedReq.GetAttribute(consumedKey)
+			assert.False(t, reqOk)
+		}()
+	}
+	wg.Wait()
 }

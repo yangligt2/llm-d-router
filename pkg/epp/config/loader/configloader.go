@@ -18,6 +18,7 @@ limitations under the License.
 package loader
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -110,6 +111,32 @@ func LoadRawConfig(configBytes []byte, logger logr.Logger, extraGates ...string)
 	return rawConfig, featureConfig, nil
 }
 
+// PluginInstantiator instantiates or reuses a plugin instance for a candidate configuration.
+type PluginInstantiator func(name, pluginType string, rawParams json.RawMessage, handle fwkplugin.Handle) (fwkplugin.Plugin, error)
+
+// InstantiateOption configures InstantiateAndConfigureWithOptions.
+type InstantiateOption func(*instantiateOptions)
+
+type instantiateOptions struct {
+	instantiator PluginInstantiator
+}
+
+// WithPluginInstantiator overrides direct Registry factory calls so unchanged
+// or reloadable plugins can be resolved through a StagePool.
+func WithPluginInstantiator(fn PluginInstantiator) InstantiateOption {
+	return func(o *instantiateOptions) {
+		o.instantiator = fn
+	}
+}
+
+func defaultPluginInstantiator(name, pluginType string, rawParams json.RawMessage, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	factory, ok := fwkplugin.Registry[pluginType]
+	if !ok {
+		return nil, fmt.Errorf("plugin type '%s' not found in registry", pluginType)
+	}
+	return factory(name, fwkplugin.StrictDecoder(rawParams), handle)
+}
+
 // InstantiateAndConfigure performs the heavy lifting of plugin instantiation, system architecture injection, and
 // scheduler construction.
 func InstantiateAndConfigure(
@@ -117,15 +144,33 @@ func InstantiateAndConfigure(
 	handle fwkplugin.Handle,
 	logger logr.Logger,
 ) (*config.Config, error) {
+	return InstantiateAndConfigureWithOptions(rawConfig, handle, logger)
+}
+
+// InstantiateAndConfigureWithOptions behaves like InstantiateAndConfigure with optional
+// plugin instantiation overrides.
+func InstantiateAndConfigureWithOptions(
+	rawConfig *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	logger logr.Logger,
+	opts ...InstantiateOption,
+) (*config.Config, error) {
+	options := instantiateOptions{instantiator: defaultPluginInstantiator}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
 	if err := validatePlugins(rawConfig.Plugins); err != nil {
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	if err := instantiatePlugins(rawConfig.Plugins, handle, logger); err != nil {
+	if err := instantiatePluginsWith(rawConfig.Plugins, handle, logger, options.instantiator); err != nil {
 		return nil, fmt.Errorf("plugin instantiation failed: %w", err)
 	}
 
-	if err := applySystemDefaults(rawConfig, handle); err != nil {
+	if err := applySystemDefaultsWithInstantiator(rawConfig, handle, options.instantiator); err != nil {
 		return nil, fmt.Errorf("system default application failed: %w", err)
 	}
 	logger.Info("Instantiated all plugins and applied system defaults. Effective raw configuration", "config", rawConfig.String())
@@ -231,9 +276,17 @@ func decodeRawConfig(logger logr.Logger, configBytes []byte) (*configapiv1.Endpo
 }
 
 func instantiatePlugins(configuredPlugins []configapiv1.PluginSpec, handle fwkplugin.Handle, logger logr.Logger) error {
+	return instantiatePluginsWith(configuredPlugins, handle, logger, defaultPluginInstantiator)
+}
+
+func instantiatePluginsWith(configuredPlugins []configapiv1.PluginSpec, handle fwkplugin.Handle, logger logr.Logger, instantiator PluginInstantiator) error {
 	orderedPlugins, err := buildPluginDAG(configuredPlugins, handle)
 	if err != nil {
 		return fmt.Errorf("failed to build plugin dependency graph: %w", err)
+	}
+
+	if instantiator == nil {
+		instantiator = defaultPluginInstantiator
 	}
 
 	for _, spec := range orderedPlugins {
@@ -242,8 +295,7 @@ func instantiatePlugins(configuredPlugins []configapiv1.PluginSpec, handle fwkpl
 			logger.Info("DEPRECATION warning: plugin is deprecated", "plugin", spec.Name, "type", spec.Type)
 		}
 
-		factory := fwkplugin.Registry[spec.Type]
-		plugin, err := factory(spec.Name, fwkplugin.StrictDecoder(spec.Parameters), handle)
+		plugin, err := instantiator(spec.Name, spec.Type, spec.Parameters, handle)
 		if err != nil {
 			return fmt.Errorf("failed to create plugin '%s' (type: %s): %w", spec.Name, spec.Type, err)
 		}

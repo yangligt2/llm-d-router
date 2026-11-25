@@ -20,6 +20,7 @@ package scheduling
 import (
 	"fmt"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
@@ -35,6 +36,19 @@ func NewSchedulerConfig(profileHandler fwksched.ProfileHandler, profiles map[str
 type SchedulerConfig struct {
 	profileHandler fwksched.ProfileHandler
 	profiles       map[string]fwksched.SchedulerProfile
+	scopeRegistry  *datalayer.ScopeRegistry
+}
+
+// WithScopeRegistry attaches a per-generation ScopeRegistry to the scheduler
+// configuration and its profiles.
+func (c *SchedulerConfig) WithScopeRegistry(reg *datalayer.ScopeRegistry) *SchedulerConfig {
+	c.scopeRegistry = reg
+	for _, p := range c.profiles {
+		if sp, ok := p.(*SchedulerProfile); ok {
+			sp.WithScopeRegistry(reg)
+		}
+	}
+	return c
 }
 
 func (c *SchedulerConfig) String() string {

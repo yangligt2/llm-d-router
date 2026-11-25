@@ -864,7 +864,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 		if debugEnabled {
 			loggerDebug.Info("Running PreRequest plugin", "plugin", name)
 		}
-		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.PreRequestExtensionPoint, plugin, request)
+		scopedRequest, violations := d.requestControlPlugins.scopeRegistry.ScopeRequest(logger, fwkrh.PreRequestExtensionPoint, plugin, request)
 		before := time.Now()
 		err := plugin.PreRequest(ctx, scopedRequest, schedulingResult)
 		metrics.RecordPluginProcessingLatency(fwkrh.PreRequestExtensionPoint, name.Type, name.Name, time.Since(before))
@@ -897,7 +897,7 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		if debugEnabled {
 			loggerDebug.Info("Running RequestHeaderProcessor plugin", "plugin", name)
 		}
-		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.RequestHeaderExtensionPoint, plugin, request)
+		scopedRequest, violations := d.requestControlPlugins.scopeRegistry.ScopeRequest(logger, fwkrh.RequestHeaderExtensionPoint, plugin, request)
 		before := time.Now()
 		if err := plugin.RequestHeader(ctx, scopedRequest); err != nil {
 			return err
@@ -941,7 +941,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			markMissing(p)
 			continue
 		}
-		if err := dataProducerPluginsWithTimeout(ctx, extensionPoint, producerTimeout(p), []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+		if err := dataProducerPluginsWithTimeout(ctx, extensionPoint, producerTimeout(p), []fwkrh.DataProducer{p}, request, endpoints, d.requestControlPlugins.scopeRegistry); err != nil {
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				break
@@ -983,7 +983,7 @@ func (d *Director) runScreeners(ctx context.Context,
 		// Violations dropped: Screen has no error return, so the scope's counter
 		// is the only signal. Scoping builds a fresh slice per screener, so no
 		// screener sees another's edits to its input.
-		scopedRequest, scopedEndpoints, _ := datalayer.ScopeInvocation(logger, fwkrh.ScreenerExtensionPoint, plugin, request, endpoints)
+		scopedRequest, scopedEndpoints, _ := d.requestControlPlugins.scopeRegistry.ScopeInvocation(logger, fwkrh.ScreenerExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
 		pluginEndpoints := datalayer.Unscope(plugin.Screen(ctx, scopedRequest, scopedEndpoints))
 		metrics.RecordPluginProcessingLatency(fwkrh.ScreenerExtensionPoint,
@@ -1019,7 +1019,7 @@ func (d *Director) runAdmissionPlugins(ctx context.Context,
 		}
 		// Violations dropped: Admit returns a denial reason rather than a plugin
 		// error, so a rejected write is not grounds to deny the request.
-		scopedRequest, scopedEndpoints, _ := datalayer.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
+		scopedRequest, scopedEndpoints, _ := d.requestControlPlugins.scopeRegistry.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
 		denyReason := plugin.Admit(ctx, scopedRequest, scopedEndpoints)
 		metrics.RecordPluginProcessingLatency(fwkrh.AdmissionExtensionPoint, name.Type, name.Name, time.Since(before))
@@ -1059,7 +1059,7 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 			loggerDebug.Info("Running ResponseReceived plugin", "plugin", name)
 		}
 		// Violations dropped: ResponseHeader has no error return.
-		scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
+		scopedRequest, _ := d.requestControlPlugins.scopeRegistry.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
 		before := time.Now()
 		plugin.ResponseHeader(ctx, scopedRequest, response, targetEndpoint)
 		metrics.RecordPluginProcessingLatency(fwkrh.ResponseReceivedExtensionPoint, name.Type, name.Name, time.Since(before))
@@ -1089,7 +1089,7 @@ func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *f
 	plugins := d.requestControlPlugins.responseStreamingPlugins
 	requests := make([]*fwksched.InferenceRequest, len(plugins))
 	for i, plugin := range plugins {
-		requests[i], _ = datalayer.ScopeRequest(logger, fwkrh.ResponseStreamingExtensionPoint, plugin, request)
+		requests[i], _ = d.requestControlPlugins.scopeRegistry.ScopeRequest(logger, fwkrh.ResponseStreamingExtensionPoint, plugin, request)
 	}
 	return requests
 }

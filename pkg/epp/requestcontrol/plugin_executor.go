@@ -35,7 +35,7 @@ import (
 // So, a plugin is executed only after all its dependencies have been executed.
 // If there is a cycle or any plugin fails with error, it returns an error.
 func executePluginsAsDAG(ctx context.Context, plugins []fwkrh.DataProducer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
-	return runProducers(ctx, fwkrh.DataProducerExtensionPoint, scopeProducers(ctx, fwkrh.DataProducerExtensionPoint, plugins, request, endpoints))
+	return runProducers(ctx, fwkrh.DataProducerExtensionPoint, scopeProducers(ctx, nil, fwkrh.DataProducerExtensionPoint, plugins, request, endpoints))
 }
 
 // producerInvocation is one DataProducer with the request and endpoints
@@ -50,12 +50,12 @@ type producerInvocation struct {
 // scopeProducers confines each producer to its declarations. Scoping copies
 // the request, so it runs on the caller's goroutine rather than on one the
 // timeout path may abandon while the director keeps writing request fields.
-func scopeProducers(ctx context.Context, extensionPoint string, plugins []fwkrh.DataProducer, request *fwksched.InferenceRequest,
+func scopeProducers(ctx context.Context, scopeReg *datalayer.ScopeRegistry, extensionPoint string, plugins []fwkrh.DataProducer, request *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint) []producerInvocation {
 	logger := log.FromContext(ctx)
 	invocations := make([]producerInvocation, len(plugins))
 	for i, plugin := range plugins {
-		scopedRequest, scopedEndpoints, violations := datalayer.ScopeInvocation(logger, extensionPoint, plugin, request, endpoints)
+		scopedRequest, scopedEndpoints, violations := scopeReg.ScopeInvocation(logger, extensionPoint, plugin, request, endpoints)
 		invocations[i] = producerInvocation{plugin: plugin, request: scopedRequest, endpoints: scopedEndpoints, violations: violations}
 	}
 	return invocations
@@ -93,7 +93,11 @@ func producerTimeout(p fwkrh.DataProducer) time.Duration {
 // (e.g. abort outbound HTTP calls) and avoid committing state after the director has moved on.
 // extensionPoint names the phase in latency metrics and scope violations.
 func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, timeout time.Duration, plugins []fwkrh.DataProducer,
-	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, scopeRegs ...*datalayer.ScopeRegistry) error {
+	var scopeReg *datalayer.ScopeRegistry
+	if len(scopeRegs) > 0 {
+		scopeReg = scopeRegs[0]
+	}
 	// The timeout path does not join the producer goroutine. Allocate the
 	// sync.Map before launching it so any cancellation-aware producer finishing
 	// a write cannot race with scheduling over lazy store initialization.
@@ -101,7 +105,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	invocations := scopeProducers(ctx, extensionPoint, plugins, request, endpoints)
+	invocations := scopeProducers(ctx, scopeReg, extensionPoint, plugins, request, endpoints)
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- runProducers(ctx, extensionPoint, invocations)

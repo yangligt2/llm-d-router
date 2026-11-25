@@ -126,7 +126,7 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
 		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 	}
-	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)
+	return s.streamDirector(reqCtx).HandleResponseBody(ctx, reqCtx, endOfStream)
 }
 
 // maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
@@ -377,7 +377,7 @@ func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *Req
 	for _, header := range resp.ResponseHeaders.Headers.Headers {
 		reqCtx.Response.Headers[header.Key] = envoy.GetHeaderValue(header)
 	}
-	return s.director.HandleResponseHeader(ctx, reqCtx)
+	return s.streamDirector(reqCtx).HandleResponseHeader(ctx, reqCtx)
 }
 
 // generateResponseHeaderResponse re-sets the response headers after the

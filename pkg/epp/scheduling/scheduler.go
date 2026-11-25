@@ -50,12 +50,14 @@ func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 	return &Scheduler{
 		profileHandler: config.profileHandler,
 		profiles:       config.profiles,
+		scopeRegistry:  config.scopeRegistry,
 	}
 }
 
 type Scheduler struct {
 	profileHandler fwksched.ProfileHandler
 	profiles       map[string]fwksched.SchedulerProfile
+	scopeRegistry  *datalayer.ScopeRegistry
 }
 
 // Schedule finds the target pod based on metrics and the requested lora adapter.
@@ -90,7 +92,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 		// visible only through plugin_data_scope_violations_total. The profiles
 		// the handler returns run against the unscoped request below; each
 		// filter and scorer is scoped against its own declarations.
-		scopedRequest, _ := datalayer.ScopeRequest(logger, profilePickerExtensionPoint, s.profileHandler, request)
+		scopedRequest, _ := s.scopeRegistry.ScopeRequest(logger, profilePickerExtensionPoint, s.profileHandler, request)
 		before := time.Now()
 		profiles := s.profileHandler.Pick(ctx, scopedRequest, s.profiles, profileRunResults)
 		metrics.RecordPluginProcessingLatency(profilePickerExtensionPoint, handlerName.Type, handlerName.Name, time.Since(before))
@@ -135,7 +137,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	if verboseEnabled {
 		loggerVerbose.Info("Running profile handler, ProcessResults", "plugin", handlerName)
 	}
-	scopedRequest, violations := datalayer.ScopeRequest(logger, processProfilesResultsExtensionPoint, s.profileHandler, request)
+	scopedRequest, violations := s.scopeRegistry.ScopeRequest(logger, processProfilesResultsExtensionPoint, s.profileHandler, request)
 	before := time.Now()
 	result, err = s.profileHandler.ProcessResults(ctx, scopedRequest, profileRunResults)
 	metrics.RecordPluginProcessingLatency(processProfilesResultsExtensionPoint, handlerName.Type, handlerName.Name, time.Since(before))

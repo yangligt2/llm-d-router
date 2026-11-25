@@ -45,6 +45,7 @@ type healthServer struct {
 	leaderElectionEnabled bool
 	supporters            []appProtocolSupporter
 	readinessCheckers     []fwkplugin.ReadinessChecker
+	snapshot              func() ([]appProtocolSupporter, []fwkplugin.ReadinessChecker)
 	draining              *atomic.Bool // nil or false: not draining. Set on SIGTERM during graceful shutdown.
 }
 
@@ -118,11 +119,19 @@ func (s *healthServer) Check(ctx context.Context, in *healthPb.HealthCheckReques
 	return &healthPb.HealthCheckResponse{Status: healthPb.HealthCheckResponse_SERVING}, nil
 }
 
+func (s *healthServer) activeDependencies() ([]appProtocolSupporter, []fwkplugin.ReadinessChecker) {
+	if s.snapshot != nil {
+		return s.snapshot()
+	}
+	return s.supporters, s.readinessCheckers
+}
+
 func (s *healthServer) checkPluginReadiness(service string) error {
 	if service != "" && service != ReadinessCheckService && service != extProcPb.ExternalProcessor_ServiceDesc.ServiceName {
 		return nil
 	}
-	for _, checker := range s.readinessCheckers {
+	_, checkers := s.activeDependencies()
+	for _, checker := range checkers {
 		if err := checker.CheckReady(); err != nil {
 			return fmt.Errorf("plugin %s is not ready: %w", checker.TypedName(), err)
 		}
@@ -134,18 +143,26 @@ func (s *healthServer) checkProtocolSupport(isLive bool) bool {
 	if !isLive {
 		return true
 	}
-	pool, err := s.datastore.PoolGet()
+	supporters, _ := s.activeDependencies()
+	return checkAppProtocolSupport(s.logger, s.datastore, supporters) == nil
+}
+
+func checkAppProtocolSupport(logger logr.Logger, ds datastore.Datastore, supporters []appProtocolSupporter) error {
+	if ds == nil || !ds.PoolHasSynced() {
+		return nil
+	}
+	pool, err := ds.PoolGet()
 	if err != nil {
-		return true
+		return nil //nolint:nilerr // missing pool before sync is non-fatal for protocol matching
 	}
 	// An unset AppProtocol means the operator did not declare a protocol on the
 	// pool. Treat that as "no protocol constraint" rather than silently
 	// defaulting to HTTP, which would lock out file-discovery deployments and
 	// any K8s pool that uses a non-HTTP parser without setting AppProtocol.
 	if pool.AppProtocol == "" {
-		return true
+		return nil
 	}
-	for _, supporter := range s.supporters {
+	for _, supporter := range supporters {
 		if supporter == nil {
 			continue
 		}
@@ -161,12 +178,12 @@ func (s *healthServer) checkProtocolSupport(isLive bool) bool {
 			}
 		}
 		if !match {
-			s.logger.Error(nil, "parser does not support pool protocol",
+			logger.Error(nil, "parser does not support pool protocol",
 				"supported", supported, "poolProtocol", pool.AppProtocol)
-			return false
+			return fmt.Errorf("parser supports %v, pool requires protocol %q", supported, pool.AppProtocol)
 		}
 	}
-	return true
+	return nil
 }
 
 func (s *healthServer) List(ctx context.Context, _ *healthPb.HealthListRequest) (*healthPb.HealthListResponse, error) {

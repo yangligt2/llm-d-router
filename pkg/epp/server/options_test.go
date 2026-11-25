@@ -954,3 +954,42 @@ func TestLeaderElectionOverride(t *testing.T) {
 		t.Errorf("override changed manager options with leader election disabled: %+v", disabled)
 	}
 }
+
+func TestWatchConfigFileOptions(t *testing.T) {
+	defaultOpts := NewOptions()
+	require.False(t, defaultOpts.WatchConfigFile)
+
+	t.Run("valid_with_config_file", func(t *testing.T) {
+		fs := pflag.NewFlagSet("valid_with_config_file", pflag.ContinueOnError)
+		opts := NewOptions()
+		opts.AddFlags(fs)
+		require.NoError(t, fs.Parse([]string{"--pool-name", testPoolName, "--config-file", testConfigFile, "--watch-config-file"}))
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+		require.True(t, opts.WatchConfigFile)
+	})
+
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "missing_config_file",
+			args: []string{"--pool-name", testPoolName, "--watch-config-file"},
+		},
+		{
+			name: "with_config_text_only",
+			args: []string{"--pool-name", testPoolName, "--config-text", "apiVersion: llm-d.ai/v1", "--watch-config-file"},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := pflag.NewFlagSet(tc.name, pflag.ContinueOnError)
+			opts := NewOptions()
+			opts.AddFlags(fs)
+			require.NoError(t, fs.Parse(tc.args))
+			require.NoError(t, opts.Complete())
+			require.ErrorContains(t, opts.Validate(), "watch-config-file")
+		})
+	}
+}

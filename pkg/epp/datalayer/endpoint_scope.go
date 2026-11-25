@@ -292,6 +292,67 @@ func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin) *scopeSpec {
 	return spec
 }
 
+// ScopeRegistry holds immutable allowed-key sets derived from a generation's
+// instantiated plugins. A nil *ScopeRegistry falls back to the package-level
+// registry populated by RegisterScopeSpecs.
+type ScopeRegistry struct {
+	specs                map[string]*scopeSpec
+	fallbackMu           sync.RWMutex
+	fallbackSpecs        map[string]*scopeSpec
+	unregisteredReported sync.Map // string -> struct{}
+}
+
+// NewScopeRegistry derives allowed-key sets from each plugin's Produces() and
+// Consumes() declarations into an isolated per-generation registry.
+func NewScopeRegistry(plugins []fwkplugin.Plugin) *ScopeRegistry {
+	specs := make(map[string]*scopeSpec, len(plugins))
+	for _, plugin := range plugins {
+		if plugin == nil {
+			continue
+		}
+		specs[plugin.TypedName().String()] = buildScopeSpec(plugin)
+	}
+	return &ScopeRegistry{specs: specs}
+}
+
+func (r *ScopeRegistry) specFor(logger logr.Logger, p fwkplugin.Plugin) *scopeSpec {
+	if r == nil {
+		return scopeSpecFor(logger, p)
+	}
+	name := p.TypedName().String()
+	if spec, ok := r.specs[name]; ok {
+		return spec
+	}
+
+	r.fallbackMu.RLock()
+	spec, ok := r.fallbackSpecs[name]
+	r.fallbackMu.RUnlock()
+	if ok {
+		return spec
+	}
+
+	spec = buildScopeSpec(p)
+	r.fallbackMu.Lock()
+	if r.fallbackSpecs == nil {
+		r.fallbackSpecs = make(map[string]*scopeSpec)
+	}
+	r.fallbackSpecs[name] = spec
+	r.fallbackMu.Unlock()
+
+	if _, reported := r.unregisteredReported.LoadOrStore(name, struct{}{}); !reported {
+		logger.Error(fmt.Errorf("plugin %q has no registered scope spec; pass it to NewScopeRegistry", name),
+			"Deriving a plugin's scope from its declarations")
+	}
+	return spec
+}
+
+// Scope confines endpoints to what plugin declares within r. A nil receiver
+// falls back to the package-level Scope registry.
+func (r *ScopeRegistry) Scope(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
+	violations := &Violations{}
+	return scopeEndpointsWithSpec(r.specFor(logger, plugin), logger, extensionPoint, plugin, endpoints, violations), violations
+}
+
 // Scope confines endpoints to what plugin declares. extensionPoint labels the
 // violation counter, so a misdeclared plugin is attributable to the point that
 // ran it. The returned Violations accumulates what the plugin did outside its
@@ -305,12 +366,11 @@ func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin) *scopeSpec {
 // construction. A plugin missing from the registry has its spec derived from
 // its own declarations on first use.
 func Scope(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
-	violations := &Violations{}
-	return scopeEndpoints(logger, extensionPoint, plugin, endpoints, violations), violations
+	var r *ScopeRegistry
+	return r.Scope(logger, extensionPoint, plugin, endpoints)
 }
 
-func scopeEndpoints(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin, endpoints []fwksched.Endpoint, violations *Violations) []fwksched.Endpoint {
-	spec := scopeSpecFor(logger, plugin)
+func scopeEndpointsWithSpec(spec *scopeSpec, logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin, endpoints []fwksched.Endpoint, violations *Violations) []fwksched.Endpoint {
 	scope := &endpointScope{
 		allowedPut: spec.allowedPut,
 		allowedGet: spec.allowedGet,

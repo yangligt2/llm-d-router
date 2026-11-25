@@ -109,6 +109,41 @@ func (s *StreamingServer) SetResponders(responders []fwkrh.Responder) {
 	s.responders = responders
 }
 
+// SetSnapshotProvider configures per-stream runtime snapshot pinning. When set,
+// each Process stream acquires a StreamSnapshot at entry and executes all
+// request and response phases against that single generation.
+func (s *StreamingServer) SetSnapshotProvider(provider SnapshotProvider) {
+	s.snapshotProvider = provider
+}
+
+func (s *StreamingServer) streamDirector(reqCtx *RequestContext) Director {
+	if reqCtx != nil && reqCtx.snapshot != nil && reqCtx.snapshot.Director != nil {
+		return reqCtx.snapshot.Director
+	}
+	return s.director
+}
+
+func (s *StreamingServer) streamParserRegistry(reqCtx *RequestContext) *ParserRegistry {
+	if reqCtx != nil && reqCtx.snapshot != nil && reqCtx.snapshot.ParserRegistry != nil {
+		return reqCtx.snapshot.ParserRegistry
+	}
+	return s.parserRegistry
+}
+
+func (s *StreamingServer) streamEvictionLookup(reqCtx *RequestContext) EvictChannelLookup {
+	if reqCtx != nil && reqCtx.snapshot != nil {
+		return reqCtx.snapshot.EvictionLookup
+	}
+	return s.evictionLookup
+}
+
+func (s *StreamingServer) streamResponders(reqCtx *RequestContext) []fwkrh.Responder {
+	if reqCtx != nil && reqCtx.snapshot != nil {
+		return reqCtx.snapshot.Responders
+	}
+	return s.responders
+}
+
 type Director interface {
 	HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*RequestContext, error)
 	HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext
@@ -139,6 +174,8 @@ type StreamingServer struct {
 	maxRequestBodySize int
 	// responders may answer a request instead of routing it. Empty unless set via SetResponders.
 	responders []fwkrh.Responder
+	// snapshotProvider, when non-nil, supplies the generation snapshot pinned per stream.
+	snapshotProvider SnapshotProvider
 }
 
 // RequestContext stores context information during the life time of an HTTP request.
@@ -236,6 +273,8 @@ type RequestContext struct {
 	respBodyResp    []*extProcPb.ProcessingResponse
 	respTrailerResp *extProcPb.ProcessingResponse
 	localResp       *extProcPb.ProcessingResponse
+
+	snapshot *StreamSnapshot
 }
 
 // logKeyEPPRequestID is the log key for Request.ID.
@@ -295,7 +334,7 @@ func (s *StreamingServer) getOrResolveParser(reqCtx *RequestContext) (fwkrh.Pars
 		headers = reqCtx.Request.Headers
 	}
 	path := fwkrequest.GetRequestPath(headers)
-	parser, err := s.parserRegistry.Resolve(path)
+	parser, err := s.streamParserRegistry(reqCtx).Resolve(path)
 	if err != nil {
 		return nil, err
 	}
@@ -519,6 +558,12 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			Headers: make(map[string]string),
 		},
 	}
+	if s.snapshotProvider != nil {
+		reqCtx.snapshot = s.snapshotProvider.AcquireStreamSnapshot()
+		// Registered ahead of the stream-exit cleanup defer so LIFO execution
+		// finishes HandleResponseBody and Deregister before releasing the snapshot.
+		defer reqCtx.snapshot.Release()
+	}
 	defer func() {
 		// Finalize observations before detector cleanup and span.End.
 		if !reqCtx.responseHeadersReceivedAt.IsZero() {
@@ -587,8 +632,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	var err error
 	defer func() {
 		// Clean up eviction channel registration on exit.
-		if s.evictionLookup != nil && evictionRequestID != "" {
-			s.evictionLookup.Deregister(evictionRequestID)
+		if evictLookup := s.streamEvictionLookup(reqCtx); evictLookup != nil && evictionRequestID != "" {
+			evictLookup.Deregister(evictionRequestID)
 		}
 		fairnessID, priority := extractFairnessAndPriority(reqCtx)
 		if reqCtx.responseStatusCode != "" {
@@ -618,7 +663,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// Use a fresh context as the request context might be canceled (Client Disconnect).
 			// We only need logging from the original context.
 			cleanupCtx := log.IntoContext(context.Background(), logger)
-			s.director.HandleResponseBody(cleanupCtx, reqCtx, true)
+			s.streamDirector(reqCtx).HandleResponseBody(cleanupCtx, reqCtx, true)
 		}
 	}()
 
@@ -644,8 +689,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// Eviction triggered — transition to evicted state and let the state machine send the response.
 			logger.Info("Request evicted by flow control", "requestID", evictionRequestID)
 			reqCtx.requestState = requestEvicted
-			if s.evictionLookup != nil {
-				reqCtx.requestDroppedReason = s.evictionLookup.GetReason(evictionRequestID)
+			if evictLookup := s.streamEvictionLookup(reqCtx); evictLookup != nil {
+				reqCtx.requestDroppedReason = evictLookup.GetReason(evictionRequestID)
 			}
 			if sendErr := reqCtx.updateStateAndSendIfNeeded(srv, logger, span); sendErr != nil {
 				return sendErr
@@ -785,7 +830,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if hasInboundToolSnapshot {
 					ctx = toolcalling.WithRequestSnapshot(ctx, inboundBody, inboundToolSnapshot)
 				}
-				reqCtx, err = s.director.HandleRequest(ctx, reqCtx, parseResult.Body)
+				reqCtx, err = s.streamDirector(reqCtx).HandleRequest(ctx, reqCtx, parseResult.Body)
 				// The Director may resolve agent identity after this request span opened.
 				tracing.AttributeRequest(ctx, span)
 				if err != nil {
@@ -823,9 +868,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				// After scheduling, look up the eviction channel for eviction support.
 				// Setting evictCh from nil to a real channel dynamically enables the
 				// eviction case in the main select.
-				if s.evictionLookup != nil {
+				if evictLookup := s.streamEvictionLookup(reqCtx); evictLookup != nil {
 					evictionRequestID = reqCtx.Request.ID
-					evictCh = s.evictionLookup.Get(evictionRequestID)
+					evictCh = evictLookup.Get(evictionRequestID)
 				}
 
 				if reqCtx.SchedulingRequest != nil && reqCtx.SchedulingRequest.Body != nil {

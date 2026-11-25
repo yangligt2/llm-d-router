@@ -70,7 +70,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		}
 		// The session needs one pod for its lifetime, and that pod must serve
 		// decode; a prefill-only pod fails every session after the handshake.
-		if err := s.fallbackToEndpoint(ctx, reqCtx, s.director.GetRandomDecodeEndpoint(), 0); err != nil {
+		if err := s.fallbackToEndpoint(ctx, reqCtx, s.streamDirector(reqCtx).GetRandomDecodeEndpoint(), 0); err != nil {
 			return err
 		}
 		reqCtx.requestState = requestResponseProcessingSkipped
@@ -120,7 +120,7 @@ func isWebSocketUpgrade(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
 }
 
 func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {
-	return s.fallbackToEndpoint(ctx, reqCtx, s.director.GetRandomEndpoint(), requestSize)
+	return s.fallbackToEndpoint(ctx, reqCtx, s.streamDirector(reqCtx).GetRandomEndpoint(), requestSize)
 }
 
 // fallbackToEndpoint routes reqCtx to endpoint, answering with the no-endpoints

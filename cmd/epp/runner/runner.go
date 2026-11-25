@@ -18,6 +18,7 @@ limitations under the License.
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sync/atomic"
 	"time"
@@ -65,7 +67,6 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
@@ -217,6 +218,18 @@ type Runner struct {
 	PluginHandle  fwkplugin.Handle
 	// rawConfig caches the result of parseConfigurationPhaseOne.
 	rawConfig *configapiv1.EndpointPickerConfig
+
+	metricsMgr                *loader.MetricsManager
+	runtimeState              *RuntimeState
+	configMgr                 *ConfigManager
+	initialConfigBytes        []byte
+	initialConfigFileExisted  bool
+	baseRequestControlConfig  *requestcontrol.Config
+	initialStaged             *stagedGeneration
+	initialManaged            map[string]*loader.ManagedPlugin
+	endpointCandidates        contracts.EndpointCandidates
+	activeAdmissionController requestcontrol.AdmissionController
+	activeRequestEvictor      *fceviction.RequestEvictor
 
 	// Populated by setup(); see runWithGracefulShutdown.
 	serverRunner     *runserver.ExtProcServerRunner
@@ -539,13 +552,6 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 
-	if r.PluginHandle == nil {
-		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
-	} else if err = runserver.SetupPluginStateDebugHandler(mgr, r.PluginHandle); err != nil {
-		setupLog.Error(err, "Failed to setup plugin state debug handler")
-		return nil, nil, err
-	}
-
 	// --- Initialize Core EPP Components ---
 	if r.schedulerConfig == nil {
 		err := errSchedulerConfigMissing
@@ -570,18 +576,36 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	endpointCandidates, admissionController, priorityBandControlPlane, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates)
+	r.endpointCandidates = endpointCandidates
+	r.activeAdmissionController = admissionController
+	r.activeRequestEvictor = requestEvictor
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
 	}
 
+	var evictLookup handlers.EvictChannelLookup
+	if requestEvictor != nil {
+		evictLookup = requestEvictor.EvictionRegistry()
+	}
+
+	r.initRuntimeState(servingCtx, opts, ds, gknn.Namespace, gknn.Name, director, scheduler, evictLookup, r.dlRuntime)
+
+	if err = runserver.SetupPluginStateDebugHandler(mgr, r.PluginHandle); err != nil {
+		setupLog.Error(err, "Failed to setup plugin state debug handler")
+		return nil, nil, err
+	}
+	if err = runserver.SetupConfigDebugHandler(mgr, r.runtimeState); err != nil {
+		setupLog.Error(err, "Failed to setup config debug handler")
+		return nil, nil, err
+	}
+
 	serverRunner := runserver.NewExtProcServerRunner(opts, *gknn, controllerCfg, ds, director,
 		r.parserRegistry, eppConfig.SaturationDetector, priorityBandControlPlane)
 	serverRunner.Responders = r.requestControlConfig.Responders()
-	if requestEvictor != nil {
-		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
-	}
+	serverRunner.EvictChannelLookup = evictLookup
+	serverRunner.SnapshotProvider = r.runtimeState
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -592,14 +616,19 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	// --- Add Runnables to Manager ---
-	// Register health server.
-	parsers := r.parserRegistry.Parsers()
-	supporters := make([]appProtocolSupporter, len(parsers))
-	for i, p := range parsers {
-		supporters[i] = p
+	if opts.WatchConfigFile {
+		watcher, err := r.buildConfigWatcher(opts)
+		if err != nil {
+			setupLog.Error(err, "Failed to setup configuration file watcher")
+			return nil, nil, err
+		}
+		if err := mgr.Add(runnable.NoLeaderElection(watcher)); err != nil {
+			setupLog.Error(err, "Failed to register configuration file watcher")
+			return nil, nil, err
+		}
 	}
 
+	// --- Add Runnables to Manager ---
 	// Keep the ext_proc and health servers OUT of the manager so they outlive
 	// it. Run() runs them on a context that is only cancelled after the drain
 	// window, so on SIGTERM the manager stops (releasing the leader lease) while
@@ -609,9 +638,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.draining = &atomic.Bool{}
 	r.serverRunner = serverRunner
 	r.healthGRPCPort = opts.GRPCHealthPort
-	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
-	readinessCheckers = append(readinessCheckers, r.dlRuntime)
-	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, supporters, readinessCheckers)
+	r.healthGRPCServer = newDynamicHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, r.runtimeState.healthDependencies)
 	return mgr, ds, nil
 }
 
@@ -900,14 +927,33 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 
 	logger := log.FromContext(ctx)
 
+	if r.metricsMgr == nil {
+		r.metricsMgr = loader.NewMetricsManager(ctrlmetrics.Registry)
+	}
+
 	var configBytes []byte
+	configFileExisted := false
 	if opts.ConfigText != "" {
 		configBytes = []byte(opts.ConfigText)
+		configFileExisted = true
 	} else if opts.ConfigFile != "" { // if config was specified through a file
 		var err error
-		configBytes, err = os.ReadFile(opts.ConfigFile)
+		configBytes, err = config.ReadConfigFileBounded(opts.ConfigFile)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load config from a file '%s' - %w", opts.ConfigFile, err)
+			if opts.WatchConfigFile && errors.Is(err, os.ErrNotExist) {
+				dir := filepath.Dir(filepath.Clean(opts.ConfigFile))
+				if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+					setupLog.Info("Configuration file not present at startup; booting with default configuration until file is created",
+						"path", opts.ConfigFile)
+					configBytes = nil
+				} else {
+					return nil, fmt.Errorf("failed to load config from a file '%s' - %w", opts.ConfigFile, err)
+				}
+			} else {
+				return nil, fmt.Errorf("failed to load config from a file '%s' - %w", opts.ConfigFile, err)
+			}
+		} else {
+			configFileExisted = true
 		}
 	}
 
@@ -922,6 +968,8 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 	}
 
 	r.featureGates = featureGates
+	r.initialConfigBytes = bytes.Clone(configBytes)
+	r.initialConfigFileExisted = configFileExisted
 
 	setupLog.Info("Data layer: ENABLED")
 
@@ -945,70 +993,59 @@ func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
 func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, refreshMetricsInterval time.Duration) (*config.Config, error) {
 	logger := log.FromContext(ctx)
 
-	handle := fwkplugin.NewEppHandle(ctx, makePodListFunc(ds),
-		fwkplugin.WithMetricsRecorder(ctrlmetrics.Registry),
-		fwkplugin.WithRefreshMetricsInterval(refreshMetricsInterval),
-		fwkplugin.WithSchedulingProfileNames(loader.SchedulingProfileNames(rawConfig)))
-	r.PluginHandle = handle
-	cfg, err := loader.InstantiateAndConfigure(rawConfig, handle, logger)
+	if r.metricsMgr == nil {
+		r.metricsMgr = loader.NewMetricsManager(ctrlmetrics.Registry)
+	}
+	r.baseRequestControlConfig = r.requestControlConfig.Clone()
+	fullHash, shortHash := hashConfigContent(r.initialConfigBytes)
 
+	staged, err := r.compilePhaseTwo(
+		ctx,
+		rawConfig,
+		r.featureGates,
+		fullHash,
+		shortHash,
+		1,
+		nil,
+		refreshMetricsInterval,
+		ds,
+		r.baseRequestControlConfig,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load the configuration - %w", err)
+		return nil, err
 	}
 
-	r.schedulerConfig = cfg.SchedulerConfig
-
-	pollStatus := datalayer.NewPollStatusProducer(cfg.DataConfig)
-	handle.AddPlugin(pollStatus.TypedName().Name, pollStatus)
-
-	// Auto-create any DataProducer plugins that are needed by consumers already in
-	// the config but not yet satisfied by an existing producer.
-	if err := datalayer.CreateMissingDataProducers(ctx, fwkplugin.DefaultProducerRegistry, fwkplugin.Registry, handle); err != nil {
-		return nil, fmt.Errorf("failed to create missing data producers - %w", err)
-	}
-
-	// Add requestControl plugins
-	r.requestControlConfig.AddPlugins(handle.GetAllPlugins()...)
-	// Resolve producer phases after auto-created producers are added, so they
-	// follow the screeners and RequestHandling producers that consume their data.
-	producerPhases := datalayer.ResolveDataProducerPhases(handle.GetAllPlugins(), cfg.DataProducerPhases)
-	r.requestControlConfig.ApplyDataProducerPhases(producerPhases)
-	for name, phase := range producerPhases {
-		if phase == fwkrh.DataProducerPhaseRequestHandling {
-			logger.Info("DataProducer runs before screeners", "plugin", name, "phase", phase)
-		}
-	}
-
-	// Let plugins declare their datalayer source/extractor dependencies before Configure().
-	for _, p := range handle.GetAllPlugins() {
-		if registrant, ok := p.(fwkdl.Registrant); ok {
-			if err := registrant.RegisterDependencies(r.dlRuntime); err != nil {
-				return nil, fmt.Errorf("plugin %s RegisterDependencies: %w", p.TypedName(), err)
+	if r.dlRuntime != nil {
+		for _, reg := range staged.pendingRegs {
+			if err := r.dlRuntime.Register(reg); err != nil {
+				staged.stagePool.Abort()
+				return nil, fmt.Errorf("datalayer Register: %w", err)
 			}
 		}
 	}
 
-	// Sort data plugins in DAG order (topological sort). Also check DAG for cycles.
-	// This must run after auto-created producers are added so they are included in the ordering.
-	dag, err := datalayer.ValidateAndOrderDataDependencies(handle.GetAllPlugins(), datalayer.WithDataProducerPhases(producerPhases))
-	if err != nil {
-		return nil, fmt.Errorf("failed to load the configuration - %w", err)
+	committedManaged, _ := staged.stagePool.Commit()
+	if rawConfig != nil && staged.defaultedRaw != nil {
+		*rawConfig = *staged.defaultedRaw
 	}
+	r.PluginHandle = staged.handle
+	r.schedulerConfig = staged.eppCfg.SchedulerConfig
+	r.requestControlConfig = staged.reqCtrlCfg
+	r.parserRegistry = staged.eppCfg.ParserRegistry
+	r.initialStaged = staged
+	r.initialManaged = committedManaged
 
-	// The plugins will be executed in topologically sorted order to ensure that data is produced before it is consumed.
-	r.requestControlConfig.OrderPlugins(dag)
+	context.AfterFunc(ctx, func() {
+		if r.runtimeState != nil {
+			r.runtimeState.Close()
+		} else {
+			loader.ReleaseManagedPlugins(committedManaged)
+			r.metricsMgr.PruneUnreferenced(nil)
+		}
+	})
 
-	// Derive the scope allowed-key sets while the full plugin set, including
-	// auto-created producers, is known. A plugin missing here has its set
-	// derived from its declarations on first use, with an error log.
-	datalayer.RegisterScopeSpecs(handle.GetAllPlugins())
-
-	r.parserRegistry = cfg.ParserRegistry
-	r.requestControlConfig.WithPropagatePriority(cfg.PropagatePriority)
-	r.requestControlConfig.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
 	logger.Info("loaded configuration from file/text successfully")
-
-	return cfg, nil
+	return staged.eppCfg, nil
 }
 
 func (r *Runner) configureAndStartDatalayer(ctx context.Context, cfg *datalayer.Config, mgr ctrl.Manager) error {
@@ -1036,6 +1073,25 @@ func newHealthGRPCServer(logger logr.Logger, ds datastore.Datastore, isLeader, d
 		leaderElectionEnabled: leaderElectionEnabled,
 		supporters:            supporters,
 		readinessCheckers:     readinessCheckers,
+		draining:              draining,
+	})
+	return srv
+}
+
+func newDynamicHealthGRPCServer(
+	logger logr.Logger,
+	ds datastore.Datastore,
+	isLeader, draining *atomic.Bool,
+	leaderElectionEnabled bool,
+	snapshot func() ([]appProtocolSupporter, []fwkplugin.ReadinessChecker),
+) *grpc.Server {
+	srv := grpc.NewServer(runserver.KeepaliveEnforcementPolicy())
+	healthPb.RegisterHealthServer(srv, &healthServer{
+		logger:                logger,
+		datastore:             ds,
+		isLeader:              isLeader,
+		leaderElectionEnabled: leaderElectionEnabled,
+		snapshot:              snapshot,
 		draining:              draining,
 	})
 	return srv
@@ -1129,16 +1185,7 @@ func resolvePoolNamespace(poolNamespace string) string {
 // type, so the loader-created instance (with its real Handle wired in) is the
 // one the runner drives.
 func (r *Runner) resolveDiscovery(rawConfig *configapiv1.EndpointPickerConfig) (fwkdl.EndpointDiscovery, error) {
-	ref := rawConfig.DataLayer.Discovery.Endpoints.PluginRef
-	p := r.PluginHandle.Plugin(ref)
-	if p == nil {
-		return nil, fmt.Errorf("discovery: no plugin found with name %q", ref)
-	}
-	disc, ok := p.(fwkdl.EndpointDiscovery)
-	if !ok {
-		return nil, fmt.Errorf("discovery: plugin %q does not implement EndpointDiscovery", ref)
-	}
-	return disc, nil
+	return resolveDiscoveryFromHandle(rawConfig, r.PluginHandle)
 }
 
 // setupPeerDiscovery runs the PeerDiscovery plugin referenced by
@@ -1168,30 +1215,7 @@ func (r *Runner) setupPeerDiscovery(mgr ctrl.Manager, rawConfig *configapiv1.End
 // syncer consumes them, or when the reference names no plugin, a plugin that
 // is not a PeerDiscovery, or a k8s-peer-discovery plugin outside poolNamespace.
 func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string) (fwkdl.PeerDiscovery, error) {
-	dl := rawConfig.DataLayer
-	if dl == nil || dl.Discovery == nil || dl.Discovery.Peers == nil {
-		syncer := r.PluginHandle.CrossReplicaSyncer()
-		if _, ok := syncer.(fwkdl.PeerConsumer); ok {
-			return nil, fmt.Errorf("peerDiscovery: cross-replica syncer %q consumes the peer set, but dataLayer.discovery.peers is not configured",
-				syncer.TypedName().Name)
-		}
-		return nil, nil //nolint:nilnil // no peer discovery configured is not an error
-	}
-
-	ref := dl.Discovery.Peers.PluginRef
-	p := r.PluginHandle.Plugin(ref)
-	if p == nil {
-		return nil, fmt.Errorf("peerDiscovery: no plugin found with name %q", ref)
-	}
-	disc, ok := p.(fwkdl.PeerDiscovery)
-	if !ok {
-		return nil, fmt.Errorf("peerDiscovery: plugin %q does not implement PeerDiscovery", ref)
-	}
-	if k8sPeers, ok := p.(*k8speer.Plugin); ok && k8sPeers.Namespace() != poolNamespace {
-		return nil, fmt.Errorf("peerDiscovery: plugin %q namespace %q must match pool namespace %q: the EPP Pod cache only covers the pool namespace, so peer Pods would never be seen",
-			ref, k8sPeers.Namespace(), poolNamespace)
-	}
-	return disc, nil
+	return resolvePeerDiscoveryFromHandle(rawConfig, r.PluginHandle, poolNamespace)
 }
 
 // connectPeerStore hands the peer set to the configured cross-replica syncer
@@ -1435,11 +1459,21 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// Static bands from config apply at registry construction; --objectives-file
 	// bands are provisioned here, before the server starts serving.
 	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates)
+	r.endpointCandidates = endpointCandidates
+	r.activeAdmissionController = admissionController
+	r.activeRequestEvictor = requestEvictor
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, poolName)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
 	}
+
+	var evictLookup handlers.EvictChannelLookup
+	if requestEvictor != nil {
+		evictLookup = requestEvictor.EvictionRegistry()
+	}
+
+	r.initRuntimeState(r.servingCtx, opts, ds, namespace, poolName, director, scheduler, evictLookup)
 
 	gknn := common.GKNN{
 		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
@@ -1448,9 +1482,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, runserver.NewControllerConfig(false),
 		ds, director, r.parserRegistry, eppConfig.SaturationDetector, nil)
 	serverRunner.Responders = r.requestControlConfig.Responders()
-	if requestEvictor != nil {
-		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
-	}
+	serverRunner.EvictChannelLookup = evictLookup
+	serverRunner.SnapshotProvider = r.runtimeState
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
@@ -1471,21 +1504,22 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	isLeader.Store(true)
 
 	healthSrv := grpc.NewServer()
-	parsers := r.parserRegistry.Parsers()
-	ps := make([]appProtocolSupporter, len(parsers))
-	for i, p := range parsers {
-		ps[i] = p
-	}
 	healthPb.RegisterHealthServer(healthSrv, &healthServer{
 		logger:                ctrl.Log.WithName("health"),
 		datastore:             ds,
 		isLeader:              isLeader,
 		leaderElectionEnabled: false,
-		supporters:            ps,
-		readinessCheckers:     pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()),
+		snapshot:              r.runtimeState.healthDependencies,
 	})
 
 	g := newRunnableGroup()
+	if opts.WatchConfigFile {
+		watcher, err := r.buildConfigWatcher(opts)
+		if err != nil {
+			return fmt.Errorf("failed to setup configuration file watcher: %w", err)
+		}
+		g.Add("config-watcher", watcher.Start)
+	}
 	g.Add("discovery", func(ctx context.Context) error {
 		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
 	})
@@ -1519,7 +1553,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return runnable.NoLeaderElection(runnable.GRPCServer("health", healthSrv, opts.GRPCHealthPort)).Start(ctx)
 	})
 	g.Add("metrics", func(ctx context.Context) error {
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle)
+		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, r.runtimeState)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1548,7 +1582,7 @@ const metricsShutdownTimeout = 5 * time.Second
 // pkg/epp/metrics.Register), not the prometheus default registry. The handler
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins) error {
+func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, configProviders ...runserver.ConfigStateProvider) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1557,6 +1591,9 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 		}
 	}
 	mux.Handle(runserver.PluginStateDebugPath, runserver.NewPluginStateDebugHandler(plugins))
+	if len(configProviders) > 0 && configProviders[0] != nil {
+		mux.Handle(runserver.ConfigDebugPath, runserver.NewConfigDebugHandler(configProviders[0]))
+	}
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

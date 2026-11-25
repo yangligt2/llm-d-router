@@ -38,7 +38,8 @@ import (
 // It reports false when no responder claimed the request, in which case normal routing
 // continues.
 func (s *StreamingServer) tryRespondLocally(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) (bool, error) {
-	if len(s.responders) == 0 {
+	responders := s.streamResponders(reqCtx)
+	if len(responders) == 0 {
 		return false, nil
 	}
 	// Only GET is supported; extend this check when a responder needs another method.
@@ -56,7 +57,7 @@ func (s *StreamingServer) tryRespondLocally(ctx context.Context, reqCtx *Request
 	if s.datastore != nil {
 		endpoints = s.datastore.PodList(func(_ fwkdl.Endpoint) bool { return true })
 	}
-	for _, responder := range s.responders {
+	for _, responder := range responders {
 		resp, err := responder.Respond(ctx, request, endpoints)
 		if err != nil {
 			return true, err

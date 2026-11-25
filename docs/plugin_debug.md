@@ -55,3 +55,13 @@ Use state dumps for point-in-time debugging information that is hard to understa
 State dumps must not include request payloads, credentials, tokens, or other sensitive values. Dumps should stay bounded; summarize, cap, or omit large and high-cardinality state.
 
 The `inflight-load-producer` implementation reports the busiest endpoints up to a fixed cap, along with `totalEndpoints`, `maxEndpoints`, and `truncated` fields so operators can tell when the dump is partial.
+
+## Active configuration debug endpoint
+
+The metrics/admin server also exposes the active EPP configuration and online reload state at:
+
+```text
+/debug/config
+```
+
+The endpoint shares the same metrics/admin listener and authentication controls as `/debug/plugins/state`. It reports the active generation number, 12-character SHA-256 content hash, load timestamp, whether the latest observed file on disk matches the active in-memory configuration (`inSync`), the most recent reload outcome and error when applicable, the effective `EndpointPickerConfig` after system defaults are applied, and the active plugin instances with their lifecycle origin (`startup`, `reused`, `reloaded`, or `added`).

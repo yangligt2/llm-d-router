@@ -93,6 +93,9 @@ type ExtProcServerRunner struct {
 	// return a response ends the exchange.
 	Responders []fwkrh.Responder
 
+	// SnapshotProvider, when set, pins a single runtime configuration generation per ext_proc stream.
+	SnapshotProvider handlers.SnapshotProvider
+
 	// keepaliveTime and keepaliveTimeout are overridden only by tests.
 	keepaliveTime    time.Duration
 	keepaliveTimeout time.Duration
@@ -103,8 +106,8 @@ type ExtProcServerRunner struct {
 // ExtProcServerRunner: adding an option here reaches every ext_proc server, instead of only
 // whichever call site the author happened to edit.
 //
-// GrpcListener and EvictChannelLookup stay the caller's job -- both are optional and only
-// some call sites have one.
+// GrpcListener, EvictChannelLookup, Responders, and SnapshotProvider stay the caller's job --
+// each is optional or assembled after construction.
 func NewExtProcServerRunner(
 	opts *Options,
 	gknn common.GKNN,
@@ -321,6 +324,9 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		extProcServer.SetResponders(r.Responders)
 		if r.EvictChannelLookup != nil {
 			extProcServer.SetEvictChannelLookup(r.EvictChannelLookup)
+		}
+		if r.SnapshotProvider != nil {
+			extProcServer.SetSnapshotProvider(r.SnapshotProvider)
 		}
 		extProcPb.RegisterExternalProcessorServer(srv, extProcServer)
 

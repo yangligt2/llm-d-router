@@ -26,7 +26,7 @@ The tables in this document show complete metric names.
 
 | Component | Metric prefix | Scope |
 |---|---|---|
-| EPP / router pod | `llm_d_epp_` | EPP request and latency, in-flight load, pool, scheduler, plugin, data layer, flow control, disaggregation, ext_proc, prefix indexer, multimodal, fairness, predicted latency, model rewrite, and KV-cache metrics. |
+| EPP / router pod | `llm_d_epp_` | EPP request and latency, in-flight load, pool, scheduler, plugin, data layer, flow control, configuration reload, disaggregation, ext_proc, prefix indexer, multimodal, fairness, predicted latency, model rewrite, and KV-cache metrics. |
 | Model server / engine | Engine-specific | Metrics exposed by the model server implementation. |
 | P/D sidecar | `llm_d_disagg_sidecar_`, `moriio_dns_` | Disaggregation request, stage latency/error, tool-calling request-field outcome, and MoRI-IO peer DNS re-resolution metrics. |
 
@@ -1275,6 +1275,19 @@ first event with that tag is skipped. The EPP also logs
 `Skipping KV events with an unknown tag` at INFO level the first time it skips each `tag` value,
 with the pod and model of that event. A rising count for a tag means the engine sends an event type
 that this router version ignores.
+
+### EPP configuration reload
+
+Emitted on the EPP `/metrics` endpoint to report active configuration state and online reload outcomes when `--watch-config-file` is enabled.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_config_reload_total` | Counter | `result` | Configuration reload attempts by outcome (`success`, `invalid`, `bootstrap_only`, `read_error`, `watch_error`, `readiness_timeout`). |
+| `llm_d_epp_config_reload_duration_seconds` | Histogram | `result` | Duration of configuration reload attempts in seconds. |
+| `llm_d_epp_config_active_generation` | Gauge | - | Monotonic generation number of the active configuration, initialized to `1` at startup and incremented only when a reload commits. |
+| `llm_d_epp_config_in_sync` | Gauge | - | `1` when the latest observed configuration file matches the active in-memory configuration; `0` when the latest read or reload attempt failed. |
+| `llm_d_epp_config_last_reload_success_timestamp_seconds` | Gauge | - | Sub-second Unix timestamp in seconds of the latest committed configuration reload, or `0` before any reload commits. |
+| `llm_d_epp_config_info` | Gauge | `generation`, `content_hash` | Always `1` for the active generation and 12-character SHA-256 content hash; prior label tuples are removed on commit. |
 
 ### P/D sidecar request and stage metrics
 

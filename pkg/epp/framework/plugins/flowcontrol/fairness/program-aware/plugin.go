@@ -21,9 +21,12 @@ package programaware
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
@@ -125,10 +128,14 @@ func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plu
 	if handle != nil {
 		if reg := handle.Metrics(); reg != nil {
 			for _, c := range GetCollectors() {
-				reg.MustRegister(c)
+				if err := registerCollector(reg, c); err != nil {
+					return nil, fmt.Errorf("%s plugin %q: registering metrics: %w", ProgramAwarePluginType, name, err)
+				}
 			}
 			for _, c := range strategy.Collectors() {
-				reg.MustRegister(c)
+				if err := registerCollector(reg, c); err != nil {
+					return nil, fmt.Errorf("%s plugin %q: registering metrics: %w", ProgramAwarePluginType, name, err)
+				}
 			}
 		}
 		if cfg.EvictionTTLSeconds > 0 {
@@ -138,6 +145,18 @@ func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plu
 		}
 	}
 	return p, nil
+}
+
+func registerCollector(reg prometheus.Registerer, c prometheus.Collector) error {
+	err := reg.Register(c)
+	if err == nil {
+		return nil
+	}
+	var already prometheus.AlreadyRegisteredError
+	if errors.As(err, &already) && already.ExistingCollector == c {
+		return nil
+	}
+	return err
 }
 
 type ProgramAwarePlugin struct {
