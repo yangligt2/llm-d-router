@@ -53,6 +53,9 @@ type crossReplicaPublisher struct {
 	mu        sync.RWMutex
 	endpoints sets.Set[types.NamespacedName]
 
+	stopCh   chan struct{}
+	stopOnce sync.Once
+
 	publishFailureLog rate.Sometimes
 }
 
@@ -89,12 +92,43 @@ func newCrossReplicaPublisher(syncer fwkdl.CrossReplicaSyncer, extractors *extra
 		contributors:      contributors,
 		interval:          interval,
 		publishTimeout:    publishTimeout,
+		stopCh:            make(chan struct{}),
 		publishFailureLog: rate.Sometimes{Interval: publishFailureLogInterval},
 	}
 }
 
 func (p *crossReplicaPublisher) start(ctx context.Context) {
 	go p.run(ctx)
+}
+
+func (p *crossReplicaPublisher) stop() {
+	if p == nil || p.stopCh == nil {
+		return
+	}
+	p.stopOnce.Do(func() {
+		close(p.stopCh)
+	})
+}
+
+func (p *crossReplicaPublisher) isStopped() bool {
+	if p == nil || p.stopCh == nil {
+		return false
+	}
+	select {
+	case <-p.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *crossReplicaPublisher) seedEndpoints(keys []types.NamespacedName) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.endpoints == nil {
+		p.endpoints = sets.New[types.NamespacedName]()
+	}
+	p.endpoints.Insert(keys...)
 }
 
 func (p *crossReplicaPublisher) registerEndpoint(key types.NamespacedName) bool {
@@ -117,6 +151,8 @@ func (p *crossReplicaPublisher) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-p.stopCh:
+			return
 		case <-ticker.C:
 			p.publishAll(ctx)
 		}
@@ -133,10 +169,10 @@ func (p *crossReplicaPublisher) publishAll(ctx context.Context) {
 	start := time.Now()
 	cycle := newPublishCycle()
 	defer func() {
-		// A cycle cut short by shutdown says nothing about the syncer: its
-		// unattempted endpoints would read as failures and its duration as
-		// an outlier.
-		if ctx.Err() != nil {
+		// A cycle cut short by shutdown or publisher retirement says nothing about
+		// the syncer: its unattempted endpoints would read as failures and its
+		// duration as an outlier.
+		if ctx.Err() != nil || p.isStopped() {
 			return
 		}
 		metrics.RecordCrossReplicaPublishCycle(time.Since(start))

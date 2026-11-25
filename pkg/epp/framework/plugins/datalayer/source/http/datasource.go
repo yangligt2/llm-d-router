@@ -68,16 +68,19 @@ type HTTPDataSource[T any] struct {
 	useNodeAddress bool
 	// interval is the desired scrape period; zero means every base tick.
 	interval time.Duration
-	// onExtractor, when set, observes each extractor bound to the source.
+	// onExtractor, when set, observes each extractor bound via AppendExtractor.
 	onExtractor func(fwkplugin.Plugin)
+	// onExtractors, when set, observes the full bound extractor slice on AppendExtractor or SetExtractors.
+	onExtractors func([]fwkplugin.Plugin)
 
 	client Client
 	// parser converts the response body to T. MUST NOT return (zero, nil) for nilable T;
 	// the dispatcher does not validate.
 	parser func(io.Reader) (T, error)
 
-	mu   sync.RWMutex
-	exts []fwkdl.PollingExtractor[T]
+	mu       sync.RWMutex
+	exts     []fwkdl.PollingExtractor[T]
+	extsSnap atomic.Pointer[[]fwkdl.PollingExtractor[T]]
 
 	// certWatcher, when set, hot-reloads the mTLS client certificate. Start runs it.
 	certWatcher *certwatcher.CertWatcher
@@ -116,6 +119,7 @@ type options struct {
 	interval       time.Duration
 	proxyURL       *url.URL
 	onExtractor    func(fwkplugin.Plugin)
+	onExtractors   func([]fwkplugin.Plugin)
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -168,6 +172,12 @@ func ParseProxyURLOption(raw string) (Option, error) {
 // adapt its parser to what the extractors read. fn runs under the source's lock.
 func WithExtractorObserver(fn func(fwkplugin.Plugin)) Option {
 	return func(o *options) { o.onExtractor = fn }
+}
+
+// WithExtractorsObserver calls fn with the full bound extractor slice whenever
+// AppendExtractor or SetExtractors mutates the source's extractors. fn runs under the source's lock.
+func WithExtractorsObserver(fn func([]fwkplugin.Plugin)) Option {
+	return func(o *options) { o.onExtractors = fn }
 }
 
 // ParseIntervalOption parses a duration string from plugin parameters and
@@ -247,7 +257,7 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 			cl.Transport = rt
 		}
 	}
-	return &HTTPDataSource[T]{
+	ds := &HTTPDataSource[T]{
 		typedName:      fwkplugin.TypedName{Type: pluginType, Name: pluginName},
 		scheme:         scheme,
 		path:           path,
@@ -255,10 +265,14 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		useNodeAddress: cfg.useNodeAddress,
 		interval:       cfg.interval,
 		onExtractor:    cfg.onExtractor,
+		onExtractors:   cfg.onExtractors,
 		client:         cl,
 		parser:         parser,
 		certWatcher:    watcher,
-	}, nil
+	}
+	empty := []fwkdl.PollingExtractor[T](nil)
+	ds.extsSnap.Store(&empty)
+	return ds, nil
 }
 
 // rotatingTransport delegates to a transport that is replaced whenever the client
@@ -383,9 +397,10 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 		return err
 	}
 	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep}
-	s.mu.RLock()
-	exts := slices.Clone(s.exts)
-	s.mu.RUnlock()
+	var exts []fwkdl.PollingExtractor[T]
+	if snap := s.extsSnap.Load(); snap != nil {
+		exts = *snap
+	}
 	for _, ext := range exts {
 		if ctx.Err() != nil {
 			return nil
@@ -415,6 +430,15 @@ func (s *HTTPDataSource[T]) runExtractor(ctx context.Context, ext fwkdl.PollingE
 	}
 }
 
+// ValidateExtractor verifies that ext implements PollingExtractor[T] without mutating bound extractors.
+func (s *HTTPDataSource[T]) ValidateExtractor(ext fwkplugin.Plugin) error {
+	if _, ok := ext.(fwkdl.PollingExtractor[T]); !ok {
+		return fmt.Errorf("%w: extractor %s: expected %s, got %T",
+			ErrExtractorTypeMismatch, ext.TypedName(), reflect.TypeFor[fwkdl.PollingExtractor[T]](), ext)
+	}
+	return nil
+}
+
 // AppendExtractor binds ext as a typed PollingExtractor[T]. Duplicate-Type detection
 // is the caller's responsibility (see runtime.Configure); this is a pure append.
 func (s *HTTPDataSource[T]) AppendExtractor(ext fwkplugin.Plugin) error {
@@ -426,8 +450,39 @@ func (s *HTTPDataSource[T]) AppendExtractor(ext fwkplugin.Plugin) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exts = append(s.exts, typed)
+	snap := slices.Clone(s.exts)
+	s.extsSnap.Store(&snap)
 	if s.onExtractor != nil {
 		s.onExtractor(ext)
+	}
+	if s.onExtractors != nil {
+		raw := make([]fwkplugin.Plugin, len(s.exts))
+		for i, e := range s.exts {
+			raw[i] = e
+		}
+		s.onExtractors(raw)
+	}
+	return nil
+}
+
+// SetExtractors atomically replaces all bound extractors on the source.
+func (s *HTTPDataSource[T]) SetExtractors(exts []fwkplugin.Plugin) error {
+	typed := make([]fwkdl.PollingExtractor[T], len(exts))
+	for i, ext := range exts {
+		te, ok := ext.(fwkdl.PollingExtractor[T])
+		if !ok {
+			return fmt.Errorf("%w: extractor %s: expected %s, got %T",
+				ErrExtractorTypeMismatch, ext.TypedName(), reflect.TypeFor[fwkdl.PollingExtractor[T]](), ext)
+		}
+		typed[i] = te
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.exts = typed
+	snap := slices.Clone(typed)
+	s.extsSnap.Store(&snap)
+	if s.onExtractors != nil {
+		s.onExtractors(slices.Clone(exts))
 	}
 	return nil
 }

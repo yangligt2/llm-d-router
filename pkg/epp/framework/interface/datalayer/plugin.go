@@ -84,6 +84,15 @@ type PollingDispatcher interface {
 	Interval() time.Duration
 }
 
+// ReconfigurablePollingDispatcher is an optional interface for a
+// PollingDispatcher that validates candidate extractors without mutating live
+// state and atomically replaces bound extractors on configuration commit.
+type ReconfigurablePollingDispatcher interface {
+	PollingDispatcher
+	ValidateExtractor(ext plugin.Plugin) error
+	SetExtractors(exts []plugin.Plugin) error
+}
+
 // StartablePollingSource is an optional interface for a PollingDispatcher with
 // background work (e.g. a client certificate watcher). The runtime calls Start
 // once, synchronously, during startup.

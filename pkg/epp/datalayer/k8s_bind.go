@@ -21,7 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,8 +32,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache/synctrack"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -43,15 +47,30 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
+type notificationTarget struct {
+	src        fwkdl.NotificationSource
+	extractors []fwkdl.NotificationExtractor
+}
+
 // BindNotificationSource registers a watcher/reconciler for the source's GVK.
 // The framework core owns the cache and reconciliation; the source only receives
 // deep-copied events via Notify.
 func BindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.NotificationExtractor, mgr ctrl.Manager) error {
-	_, err := bindNotificationSource(src, extractors, mgr)
+	_, _, err := bindNotificationController(src, extractors, mgr, false)
 	return err
 }
 
 func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.NotificationExtractor, mgr ctrl.Manager) (*notificationInitialSync, error) {
+	_, initialSync, err := bindNotificationController(src, extractors, mgr, false)
+	return initialSync, err
+}
+
+func bindNotificationController(
+	src fwkdl.NotificationSource,
+	extractors []fwkdl.NotificationExtractor,
+	mgr ctrl.Manager,
+	skipNameValidation bool,
+) (*notificationReconciler, *notificationInitialSync, error) {
 	gvk := src.GVK()
 	log := mgr.GetLogger().WithName("notification-controller").WithValues("gvk", gvk.Kind)
 	initialSync := newNotificationInitialSync(src.TypedName().String())
@@ -64,6 +83,7 @@ func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.Not
 		gvk:         gvk,
 		log:         log,
 	}
+	reconciler.setTarget(src, extractors)
 
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(gvk)
@@ -96,18 +116,20 @@ func bindNotificationSource(src fwkdl.NotificationSource, extractors []fwkdl.Not
 	// one source per GVK).
 	controllerName := "notify_" + strings.ToLower(gvk.Kind) + "_" + src.TypedName().Name
 
-	err := ctrl.NewControllerManagedBy(mgr).
+	builder := ctrl.NewControllerManagedBy(mgr).
 		// Naming the controller allows you to see specific metrics/logs for this watch
 		Named(controllerName).
 		WatchesRawSource(&notificationInitialSyncSource{
 			SyncingSource: kindSource,
 			initialSync:   initialSync,
-		}).
-		Complete(reconciler)
-	if err != nil {
-		return nil, err
+		})
+	if skipNameValidation {
+		builder = builder.WithOptions(controller.Options{SkipNameValidation: ptr.To(true)})
 	}
-	return initialSync, nil
+	if err := builder.Complete(reconciler); err != nil {
+		return nil, nil, err
+	}
+	return reconciler, initialSync, nil
 }
 
 // Reconciler for notifications. This is a generic reconciler that can be used for any GVK.
@@ -115,9 +137,24 @@ type notificationReconciler struct {
 	client      client.Client
 	src         fwkdl.NotificationSource
 	extractors  []fwkdl.NotificationExtractor
+	target      atomic.Pointer[notificationTarget]
 	initialSync *notificationInitialSync
 	gvk         schema.GroupVersionKind
 	log         logr.Logger
+}
+
+func (rn *notificationReconciler) setTarget(src fwkdl.NotificationSource, extractors []fwkdl.NotificationExtractor) {
+	rn.target.Store(&notificationTarget{
+		src:        src,
+		extractors: slices.Clone(extractors),
+	})
+}
+
+func (rn *notificationReconciler) activeTarget() (fwkdl.NotificationSource, []fwkdl.NotificationExtractor) {
+	if t := rn.target.Load(); t != nil {
+		return t.src, t.extractors
+	}
+	return rn.src, rn.extractors
 }
 
 type notificationInitialSync struct {
@@ -190,7 +227,12 @@ func (rn *notificationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 func (rn *notificationReconciler) dispatch(ctx context.Context, log logr.Logger, event *fwkdl.NotificationEvent) error {
 	log.V(logging.TRACE).Info("processing notification", "eventType", event.Type)
 
-	processed, err := rn.src.Notify(ctx, *event)
+	src, extractors := rn.activeTarget()
+	if src == nil {
+		return nil
+	}
+
+	processed, err := src.Notify(ctx, *event)
 	if err != nil {
 		log.Error(err, "notifier failed to process event")
 		return err
@@ -200,11 +242,11 @@ func (rn *notificationReconciler) dispatch(ctx context.Context, log logr.Logger,
 	}
 
 	var extractErrors []error
-	for _, ext := range rn.extractors {
-		if err := runRecoveredExtractor(log, rn.src.TypedName().Type, ext.TypedName().Type, func() error {
+	for _, ext := range extractors {
+		if err := runRecoveredExtractor(log, src.TypedName().Type, ext.TypedName().Type, func() error {
 			return ext.Extract(ctx, *processed)
 		}); err != nil {
-			metrics.RecordDataLayerExtractError(rn.src.TypedName().Type, ext.TypedName().Type)
+			metrics.RecordDataLayerExtractError(src.TypedName().Type, ext.TypedName().Type)
 			log.Error(err, "extractor failed", "extractor", ext.TypedName())
 			extractErrors = append(extractErrors, fmt.Errorf("extractor %s failed: %w", ext.TypedName(), err))
 		}

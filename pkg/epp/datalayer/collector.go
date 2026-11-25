@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -60,6 +61,11 @@ func (t *TimeTicker) Channel() <-chan time.Time {
 	return t.C
 }
 
+type collectorUpdate struct {
+	ticker      Ticker
+	dispatchers []fwkdl.PollingDispatcher
+}
+
 // Collector runs data collection for a single endpoint.
 //
 // Lifecycle contract: any in-flight write the collection goroutine performs
@@ -67,14 +73,19 @@ func (t *TimeTicker) Channel() <-chan time.Time {
 // mutate or release endpoint state immediately after Stop returns without
 // racing the collection goroutine.
 type Collector struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu            sync.Mutex
+	cancel        context.CancelFunc
+	done          chan struct{}
+	pendingUpdate atomic.Pointer[collectorUpdate]
+	updateNotify  chan struct{}
 }
 
 // NewCollector returns a new collector.
 func NewCollector() *Collector {
-	return &Collector{done: make(chan struct{})}
+	return &Collector{
+		done:         make(chan struct{}),
+		updateNotify: make(chan struct{}, 1),
+	}
 }
 
 // Start launches the collection goroutine.
@@ -120,8 +131,45 @@ func (c *Collector) Stop() {
 	}
 }
 
+// Update replaces the collector's dispatchers and, when newTicker is non-nil,
+// swaps its base ticker while preserving consecutive failure status for retained sources.
+func (c *Collector) Update(newTicker Ticker, dispatchers []fwkdl.PollingDispatcher) error {
+	if len(dispatchers) == 0 {
+		if newTicker != nil {
+			newTicker.Stop()
+		}
+		return errors.New("cannot update collector with empty dispatchers")
+	}
+	for _, d := range dispatchers {
+		if d == nil {
+			if newTicker != nil {
+				newTicker.Stop()
+			}
+			return errors.New("cannot add nil dispatcher")
+		}
+	}
+	for _, d := range dispatchers {
+		metrics.InitDataLayerPollMetrics(d.TypedName().Type)
+	}
+	prev := c.pendingUpdate.Swap(&collectorUpdate{
+		ticker:      newTicker,
+		dispatchers: dispatchers,
+	})
+	if prev != nil && prev.ticker != nil {
+		prev.ticker.Stop()
+	}
+	select {
+	case c.updateNotify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) {
 	defer func() {
+		if pending := c.pendingUpdate.Swap(nil); pending != nil && pending.ticker != nil {
+			pending.ticker.Stop()
+		}
 		close(c.done)
 		ticker.Stop()
 	}()
@@ -132,11 +180,48 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		statuses[i].key = fwkdl.PollStatusDataKey(disp.TypedName().Name)
 	}
 
+	applyUpdate := func(u *collectorUpdate) {
+		prevByKey := make(map[fwkplugin.DataKey]pollStatusRecorder, len(statuses))
+		for _, rec := range statuses {
+			prevByKey[rec.key] = rec
+		}
+		nextStatuses := make([]pollStatusRecorder, len(u.dispatchers))
+		keptKeys := make(map[fwkplugin.DataKey]struct{}, len(u.dispatchers))
+		for i, disp := range u.dispatchers {
+			key := fwkdl.PollStatusDataKey(disp.TypedName().Name)
+			keptKeys[key] = struct{}{}
+			if existing, ok := prevByKey[key]; ok {
+				nextStatuses[i] = existing
+			} else {
+				nextStatuses[i] = pollStatusRecorder{key: key}
+			}
+		}
+		for key, oldRec := range prevByKey {
+			if _, kept := keptKeys[key]; !kept && oldRec.status.ConsecutiveFailures > 0 {
+				ep.GetAttributes().Put(key, &fwkdl.PollStatus{})
+			}
+		}
+		dispatchers = u.dispatchers
+		statuses = nextStatuses
+		if u.ticker != nil {
+			ticker.Stop()
+			ticker = u.ticker
+		}
+	}
+
 	for {
+		if u := c.pendingUpdate.Swap(nil); u != nil {
+			applyUpdate(u)
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.updateNotify:
+			continue
 		case <-ticker.Channel():
+			if u := c.pendingUpdate.Swap(nil); u != nil {
+				applyUpdate(u)
+			}
 			for i, disp := range dispatchers {
 				if ctx.Err() != nil {
 					return

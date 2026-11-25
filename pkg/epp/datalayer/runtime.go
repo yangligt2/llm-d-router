@@ -27,6 +27,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -50,16 +51,39 @@ const (
 	variantEndpoint     sourceVariant = "endpoint"
 )
 
+type liveEndpoint struct {
+	ctx      context.Context
+	endpoint fwkdl.Endpoint
+}
+
+type boundNotificationController struct {
+	reconciler  *notificationReconciler
+	initialSync *notificationInitialSync
+}
+
 // Runtime manages data sources, extractors, their mapping, and endpoint lifecycle.
 type Runtime struct {
-	pollingInterval time.Duration
+	basePollingInterval time.Duration
+	pollingInterval     time.Duration
 
+	stateMu      sync.RWMutex
 	dispatchers  *pollingDispatchers
 	notification *notificationManager
 	endpoint     *endpointManager
 	extractors   *extractorMap
 
-	crossReplicaPub *crossReplicaPublisher
+	crossReplicaPub         *crossReplicaPublisher
+	crossReplicaSyncStarted bool
+
+	servingCtx         context.Context
+	mgr                ctrl.Manager
+	startedSyncers     map[fwkdl.CrossReplicaStarter]struct{}
+	startedPollers     map[fwkdl.StartablePollingSource]struct{}
+	boundNotifications map[schema.GroupVersionKind]*boundNotificationController
+
+	endpointsMu         sync.Mutex
+	liveEndpoints       map[types.NamespacedName]liveEndpoint
+	activeExtractorKeys map[string]struct{}
 
 	notificationSyncMu sync.RWMutex
 	// notificationSyncs remains nil until Start has registered every source.
@@ -84,175 +108,48 @@ func NewRuntime(pollingInterval time.Duration) *Runtime {
 		interval = pollingInterval
 	}
 	return &Runtime{
-		pollingInterval: interval,
-		dispatchers:     newPollingDispatchers(),
-		notification:    newNotificationManager(),
-		endpoint:        newEndpointManager(),
-		extractors:      newExtractorMap(),
-		collectors:      newCollectorManager(),
-		logger:          logr.Discard(),
+		basePollingInterval: interval,
+		pollingInterval:     interval,
+		dispatchers:         newPollingDispatchers(),
+		notification:        newNotificationManager(),
+		endpoint:            newEndpointManager(),
+		extractors:          newExtractorMap(),
+		startedSyncers:      make(map[fwkdl.CrossReplicaStarter]struct{}),
+		startedPollers:      make(map[fwkdl.StartablePollingSource]struct{}),
+		boundNotifications:  make(map[schema.GroupVersionKind]*boundNotificationController),
+		liveEndpoints:       make(map[types.NamespacedName]liveEndpoint),
+		activeExtractorKeys: make(map[string]struct{}),
+		collectors:          newCollectorManager(),
+		logger:              logr.Discard(),
 	}
 }
 
 // Configure is called to transform the configuration information into the Runtime's
 // internal fields.
 func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
-	hasPending := len(r.pendingRegistrations) > 0
-	if (cfg == nil || len(cfg.Sources) == 0) && !hasPending {
-		return errors.New("data layer enabled but no data sources configured")
+	r.pendingMu.Lock()
+	pending := make([]fwkdl.PendingRegistration, len(r.pendingRegistrations))
+	copy(pending, r.pendingRegistrations)
+	r.pendingMu.Unlock()
+
+	plan, err := r.compile(cfg, pending, logger, nil)
+	if err != nil {
+		return err
 	}
-
-	r.logger = logger
-	numSources := 0
-	if cfg != nil {
-		numSources = len(cfg.Sources)
-	}
-	logger.Info("Configuring datalayer runtime", "numSources", numSources)
-
-	// Lower the base tick to the smallest source interval so that no
-	// source is forced to run slower than its configured cadence.
-	if cfg != nil {
-		for _, srcCfg := range cfg.Sources {
-			if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
-				if iv := disp.Interval(); iv > 0 && iv < r.pollingInterval {
-					r.pollingInterval = iv
-				}
-			}
-		}
-		if r.pollingInterval < defaultRefreshInterval {
-			r.pollingInterval = defaultRefreshInterval
-		}
-	}
-
-	// boundTypes tracks (srcName, extractor type) pairs bound by user config.
-	// Pending registrations consult this so code-registered defaults yield to
-	// user-config extractors of the same Type. Registrations from other plugins
-	// are not recorded here: same-Type plugin instances are distinct extractors
-	// (name-qualified data keys) and each must be wired.
-	boundTypes := make(map[string]map[string]struct{})
-	markBound := func(srcName, extType string) {
-		if boundTypes[srcName] == nil {
-			boundTypes[srcName] = make(map[string]struct{})
-		}
-		boundTypes[srcName][extType] = struct{}{}
-	}
-
-	gvk := newGvk()
-	if cfg != nil {
-		for _, srcCfg := range cfg.Sources {
-			src := srcCfg.Plugin
-			srcName := src.TypedName().Name
-
-			logger.V(logging.DEFAULT).Info("Processing source", "source", srcName, "numExtractors", len(srcCfg.Extractors))
-			if err := r.validateSourceExtractors(src, srcCfg.Extractors); err != nil {
-				return err
-			}
-
-			if disp, ok := src.(fwkdl.PollingDispatcher); ok {
-				period, err := periodTicks(disp.Interval(), r.pollingInterval)
-				if err != nil {
-					return fmt.Errorf("source %s: %w", srcName, err)
-				}
-				if requested := disp.Interval(); requested > 0 {
-					effective := time.Duration(period) * r.pollingInterval
-					if effective != requested {
-						logger.Info("source interval rounded to nearest base-tick multiple",
-							"source", srcName, "requested", requested, "effective", effective)
-					}
-				}
-				src = newIntervalDispatcher(disp, period)
-			}
-
-			if err := r.registerSource(src, gvk); err != nil {
-				return err
-			}
-
-			// PollingDispatchers own their extractors; notification/endpoint use extractorMap.
-			if disp, ok := src.(fwkdl.PollingDispatcher); ok {
-				for _, ext := range srcCfg.Extractors {
-					if err := disp.AppendExtractor(ext); err != nil {
-						return fmt.Errorf("dispatcher %s rejected extractor %s: %w",
-							src.TypedName(), ext.TypedName(), err)
-					}
-					markBound(srcName, ext.TypedName().Type)
-				}
-			} else {
-				for _, ext := range srcCfg.Extractors {
-					r.extractors.Append(srcName, ext)
-					markBound(srcName, ext.TypedName().Type)
-				}
-			}
-
-			extractorNames := make([]string, len(srcCfg.Extractors))
-			for i, ext := range srcCfg.Extractors {
-				extractorNames[i] = ext.TypedName().String()
-			}
-			logger.V(logging.DEFAULT).Info("Source configured", "source", srcName, "extractors", extractorNames)
-		}
-	}
-
-	if err := r.validateNoCrossVariantCollisions(); err != nil {
+	if err := applyPlanPollingExtractors(plan); err != nil {
 		return err
 	}
 
-	// Resolve code-registered pending registrations after processing user config.
-	for _, pending := range r.pendingRegistrations {
-		var gvkFilter *schema.GroupVersionKind
-		if ns, ok := pending.DefaultSource.(fwkdl.NotificationSource); ok {
-			sourceGVK := ns.GVK()
-			gvkFilter = &sourceGVK
-		}
-		srcName, matchedSrc, err := r.findSourceByType(pending.SourceType, gvkFilter)
-		if err != nil {
-			return fmt.Errorf("resolve %s: %w", pending.Extractor.TypedName(), err)
-		}
-
-		if matchedSrc == nil {
-			if pending.DefaultSource == nil {
-				msg := fmt.Sprintf("extractor %s requires source type %s, not configured",
-					pending.Extractor.TypedName(), pending.SourceType)
-				if pending.IfMissing == fwkdl.Warn {
-					logger.Info("datalayer: skipping unresolved dependency", "reason", msg)
-					continue
-				}
-				return errors.New(msg)
-			}
-			if err := r.registerSource(pending.DefaultSource, gvk); err != nil {
-				return fmt.Errorf("auto-register default source for %s: %w", pending.Extractor.TypedName(), err)
-			}
-			srcName = pending.DefaultSource.TypedName().Name
-			matchedSrc = pending.DefaultSource
-		}
-
-		if err := r.validateSourceExtractors(matchedSrc, []fwkplugin.Plugin{pending.Extractor}); err != nil {
-			return fmt.Errorf("code-registered extractor %s incompatible with source %s: %w",
-				pending.Extractor.TypedName(), srcName, err)
-		}
-
-		// Yield to user-config extractor of the same Type on this source.
-		extType := pending.Extractor.TypedName().Type
-		if _, alreadyBound := boundTypes[srcName][extType]; alreadyBound {
-			continue
-		}
-
-		if disp, ok := matchedSrc.(fwkdl.PollingDispatcher); ok {
-			if err := disp.AppendExtractor(pending.Extractor); err != nil {
-				return fmt.Errorf("dispatcher %s rejected pending extractor %s: %w",
-					matchedSrc.TypedName(), pending.Extractor.TypedName(), err)
-			}
-		} else {
-			r.extractors.Append(srcName, pending.Extractor)
-		}
-	}
-
-	if cfg != nil {
-		r.crossReplicaPub = newCrossReplicaPublisher(cfg.Syncer, r.extractors, cfg.SyncInterval, cfg.PublishTimeout)
-	}
-
-	logger.Info("Datalayer runtime configured",
-		"pollers", r.dispatchers.Count(),
-		"notifiers", r.notification.Count(),
-		"endpointSources", r.endpoint.Count())
+	r.stateMu.Lock()
+	r.logger = logger
+	r.pollingInterval = plan.pollingInterval
+	r.dispatchers = plan.dispatchers
+	r.notification = plan.notification
+	r.endpoint = plan.endpoint
+	r.extractors = plan.extractors
+	r.crossReplicaPub = plan.crossReplicaPub
+	r.activeExtractorKeys = plan.extractorKeys
+	r.stateMu.Unlock()
 	return nil
 }
 
@@ -268,135 +165,15 @@ func (r *Runtime) Register(reg fwkdl.PendingRegistration) error {
 	return nil
 }
 
-// registerSource dispatches src to the matching variant manager. g enforces
-// per-Configure-call GVK uniqueness for NotificationSources. src may be a
-// PollingDispatcher (not a DataSource), so the parameter is plugin.Plugin.
-// A source that implements more than one variant interface is rejected: type-
-// switch order would otherwise silently bind it to the first match, hiding the
-// ambiguity until a notification or endpoint event mismatched its handler.
-func (r *Runtime) registerSource(src fwkplugin.Plugin, g *gvk) error {
-	var variants []string
-	if _, ok := src.(fwkdl.PollingDispatcher); ok {
-		variants = append(variants, string(variantPolling))
-	}
-	if _, ok := src.(fwkdl.NotificationSource); ok {
-		variants = append(variants, string(variantNotification))
-	}
-	if _, ok := src.(fwkdl.EndpointSource); ok {
-		variants = append(variants, string(variantEndpoint))
-	}
-	if len(variants) > 1 {
-		return fmt.Errorf("source %s implements multiple variant interfaces (%v); a source must implement exactly one of PollingDispatcher, NotificationSource, EndpointSource",
-			src.TypedName().String(), variants)
-	}
-
-	switch s := src.(type) {
-	case fwkdl.PollingDispatcher:
-		return r.dispatchers.Register(s)
-	case fwkdl.NotificationSource:
-		if err := g.Check(s); err != nil {
-			return err
-		}
-		r.notification.Set(s)
-		return nil
-	case fwkdl.EndpointSource:
-		r.endpoint.Set(s)
-		return nil
-	default:
-		return fmt.Errorf("skipping unknown datasource plugin type %s", src.TypedName().String())
-	}
-}
-
-// validateNoCrossVariantCollisions errors if any SourceType is registered in
-// more than one variant manager. findSourceByType already catches this when
-// a pending extractor references the colliding type; this check fires
-// exhaustively at end of Configure for the no-pending case.
-func (r *Runtime) validateNoCrossVariantCollisions() error {
-	type seenSource struct {
-		variant sourceVariant
-		name    string
-	}
-	seen := make(map[string]seenSource)
-
-	check := func(name string, src fwkplugin.Plugin, v sourceVariant) error {
-		t := src.TypedName().Type
-		if prior, ok := seen[t]; ok && prior.variant != v {
-			return fmt.Errorf("%w: %q in %s (%s) and %s (%s)",
-				ErrSourceTypeCollision, t, prior.variant, prior.name, v, name)
-		}
-		seen[t] = seenSource{variant: v, name: name}
-		return nil
-	}
-
-	for name, disp := range r.dispatchers.Dispatchers() {
-		if err := check(name, disp, variantPolling); err != nil {
-			return err
-		}
-	}
-
-	var firstErr error
-	r.notification.Range(func(name string, src fwkdl.NotificationSource) bool {
-		if err := check(name, src, variantNotification); err != nil {
-			firstErr = err
-			return false
-		}
-		return true
-	})
-	if firstErr != nil {
-		return firstErr
-	}
-	r.endpoint.Range(func(name string, src fwkdl.EndpointSource) bool {
-		if err := check(name, src, variantEndpoint); err != nil {
-			firstErr = err
-			return false
-		}
-		return true
-	})
-	return firstErr
-}
-
-// findSourceByType walks every variant manager and returns the matching source.
-// Returns ErrSourceTypeCollision if sourceType is registered in more than one variant.
-// Return type is plugin.Plugin because PollingDispatcher is not a DataSource.
-func (r *Runtime) findSourceByType(sourceType string, gvkFilter *schema.GroupVersionKind) (string, fwkplugin.Plugin, error) {
-	matches := func(src fwkplugin.Plugin) bool {
-		if src.TypedName().Type != sourceType {
-			return false
-		}
-		if gvkFilter != nil {
-			if ns, ok := src.(fwkdl.NotificationSource); ok {
-				if ns.GVK().String() != gvkFilter.String() {
-					return false
-				}
-			}
-		}
-		return true
-	}
-
-	// Polling dispatchers searched first; one-pass scan.
-	var pollingHit sourceHit
-	for name, disp := range r.dispatchers.Dispatchers() {
-		if matches(disp) {
-			pollingHit = sourceHit{variant: variantPolling, name: name, src: disp}
-			break
-		}
-	}
-
-	matched, err := findUnique(sourceType,
-		pollingHit,
-		r.notification.findFirst(matches),
-		r.endpoint.findFirst(matches),
-	)
-	if err != nil {
-		return "", nil, err
-	}
-	return matched.name, matched.src, nil
-}
-
 // Start is called to enable the Runtime to start processing data collection. It wires
 // Kubernetes notifications into the manager, starts cross-replica syncing and starts
 // the background work of polling sources that have any.
 func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
+	r.stateMu.Lock()
+	r.servingCtx = ctx
+	r.mgr = mgr
+	r.stateMu.Unlock()
+
 	r.notificationSyncMu.Lock()
 	r.notificationSyncs = nil
 	r.notificationSyncMu.Unlock()
@@ -405,15 +182,8 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 		return err
 	}
 
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = id.PollingDispatcher
-		}
-		if s, ok := d.(fwkdl.StartablePollingSource); ok {
-			if err := s.Start(ctx); err != nil {
-				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
-			}
-		}
+	if err := r.StartPollingSources(ctx); err != nil {
+		return err
 	}
 
 	notificationSyncs := make([]*notificationInitialSync, 0, r.notification.Count())
@@ -425,10 +195,19 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 				extractors[i] = e.(fwkdl.NotificationExtractor)
 			}
 		}
-		initialSync, err := bindNotificationSource(src, extractors, mgr)
+		reconciler, initialSync, err := bindNotificationController(src, extractors, mgr, false)
 		if err != nil {
 			return fmt.Errorf("failed to bind notification source %s: %w", src.TypedName(), err)
 		}
+		r.stateMu.Lock()
+		if r.boundNotifications == nil {
+			r.boundNotifications = make(map[schema.GroupVersionKind]*boundNotificationController)
+		}
+		r.boundNotifications[src.GVK()] = &boundNotificationController{
+			reconciler:  reconciler,
+			initialSync: initialSync,
+		}
+		r.stateMu.Unlock()
 		notificationSyncs = append(notificationSyncs, initialSync)
 		return nil
 	})
@@ -439,6 +218,36 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 	r.notificationSyncMu.Lock()
 	r.notificationSyncs = notificationSyncs
 	r.notificationSyncMu.Unlock()
+	return nil
+}
+
+// StartPollingSources starts any configured StartablePollingSource instances not yet started.
+func (r *Runtime) StartPollingSources(ctx context.Context) error {
+	r.stateMu.Lock()
+	if r.servingCtx == nil {
+		r.servingCtx = ctx
+	}
+	var toStart []fwkdl.StartablePollingSource
+	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		if s, ok := d.(fwkdl.StartablePollingSource); ok {
+			if !r.isPollerStartedLocked(s) {
+				toStart = append(toStart, s)
+			}
+		}
+	}
+	r.stateMu.Unlock()
+
+	for _, s := range toStart {
+		if err := s.Start(ctx); err != nil {
+			return fmt.Errorf("failed to start polling source %s: %w", s.TypedName(), err)
+		}
+		r.stateMu.Lock()
+		r.markPollerStartedLocked(s)
+		r.stateMu.Unlock()
+	}
 	return nil
 }
 
@@ -466,32 +275,48 @@ func (*Runtime) TypedName() fwkplugin.TypedName {
 // StartCrossReplicaSync starts the configured cross-replica syncer, when it
 // implements CrossReplicaStarter, and the shared cross-replica publishing loop.
 func (r *Runtime) StartCrossReplicaSync(ctx context.Context) error {
-	if r.crossReplicaPub == nil {
+	r.stateMu.Lock()
+	if r.servingCtx == nil {
+		r.servingCtx = ctx
+	}
+	r.crossReplicaSyncStarted = true
+	pub := r.crossReplicaPub
+	var starter fwkdl.CrossReplicaStarter
+	if pub != nil {
+		if st, ok := pub.syncer.(fwkdl.CrossReplicaStarter); ok {
+			if !r.isSyncerStartedLocked(st) {
+				starter = st
+			}
+		}
+	}
+	r.stateMu.Unlock()
+
+	if pub == nil {
 		return nil
 	}
-	if starter, ok := r.crossReplicaPub.syncer.(fwkdl.CrossReplicaStarter); ok {
+	if starter != nil {
 		if err := starter.Start(ctx); err != nil {
 			return fmt.Errorf("failed to start cross-replica syncer: %w", err)
 		}
+		r.stateMu.Lock()
+		r.markSyncerStartedLocked(starter)
+		r.stateMu.Unlock()
 	}
-	r.crossReplicaPub.start(ctx)
+	pub.start(ctx)
 	return nil
 }
 
 // NewEndpoint sets up data polling on the provided endpoint.
 func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+	r.stateMu.RLock()
+	defer r.stateMu.RUnlock()
+
 	logger, _ := logr.FromContext(ctx)
 	logger = logger.WithValues("endpoint", endpointMetadata.GetID())
 
 	endpoint := fwkdl.NewEndpoint(endpointMetadata, nil)
 
-	dispatchers := make([]fwkdl.PollingDispatcher, 0, r.dispatchers.Count())
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = newIntervalDispatcher(id.PollingDispatcher, id.period)
-		}
-		dispatchers = append(dispatchers, d)
-	}
+	dispatchers := cloneEndpointDispatchersMap(r.dispatchers)
 	key := endpointMetadata.GetID()
 	// The collector is registered before the cross-replica publisher: a
 	// ReleaseEndpoint of the same endpoint holds the collector until it has
@@ -523,6 +348,13 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 		logger.Info("No polling sources configured, creating endpoint without collector")
 	}
 
+	r.endpointsMu.Lock()
+	if r.liveEndpoints == nil {
+		r.liveEndpoints = make(map[types.NamespacedName]liveEndpoint)
+	}
+	r.liveEndpoints[key] = liveEndpoint{ctx: ctx, endpoint: endpoint}
+	r.endpointsMu.Unlock()
+
 	r.dispatchEndpointEvent(ctx, logger, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint})
 
 	return endpoint
@@ -530,7 +362,14 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 
 // ReleaseEndpoint terminates polling for data on the given endpoint.
 func (r *Runtime) ReleaseEndpoint(ep fwkdl.Endpoint) {
+	r.stateMu.RLock()
+	defer r.stateMu.RUnlock()
+
 	key := ep.GetMetadata().GetID()
+	r.endpointsMu.Lock()
+	delete(r.liveEndpoints, key)
+	r.endpointsMu.Unlock()
+
 	if r.crossReplicaPub != nil {
 		_, err := r.crossReplicaPub.delete(context.Background(), key)
 		if err != nil {
@@ -545,8 +384,18 @@ func (r *Runtime) ReleaseEndpoint(ep fwkdl.Endpoint) {
 
 // UpdateEndpoint dispatches an add/update lifecycle event for an existing endpoint.
 func (r *Runtime) UpdateEndpoint(ctx context.Context, ep fwkdl.Endpoint) {
+	r.stateMu.RLock()
+	defer r.stateMu.RUnlock()
+
+	key := ep.GetMetadata().GetID()
+	r.endpointsMu.Lock()
+	if _, ok := r.liveEndpoints[key]; ok {
+		r.liveEndpoints[key] = liveEndpoint{ctx: ctx, endpoint: ep}
+	}
+	r.endpointsMu.Unlock()
+
 	logger, _ := logr.FromContext(ctx)
-	logger = logger.WithValues("endpoint", ep.GetMetadata().GetID())
+	logger = logger.WithValues("endpoint", key)
 	r.dispatchEndpointEvent(ctx, logger, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep})
 }
 

@@ -43,7 +43,6 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -182,7 +181,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
-	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 	"github.com/llm-d/llm-d-router/version"
 )
 
@@ -232,6 +230,7 @@ type Runner struct {
 	activeFlowControl         *flowControlRuntime
 	activeAdmissionController requestcontrol.AdmissionController
 	activeRequestEvictor      *fceviction.RequestEvictor
+	peerDiscoveryCtrl         *peerDiscoveryController
 
 	// Populated by setup(); see runWithGracefulShutdown.
 	serverRunner     *runserver.ExtProcServerRunner
@@ -1056,8 +1055,21 @@ func (r *Runner) configureAndStartDatalayer(ctx context.Context, cfg *datalayer.
 	if err := r.dlRuntime.Configure(cfg, setupLog); err != nil {
 		return err
 	}
+	r.seedInitialDataLayerOwnerTokens(cfg)
 
 	return r.dlRuntime.Start(ctx, mgr)
+}
+
+func (r *Runner) seedInitialDataLayerOwnerTokens(cfg *datalayer.Config) {
+	if r.dlRuntime == nil || r.initialStaged == nil {
+		return
+	}
+	r.dlRuntime.RecordInitialOwnerTokens(cfg, setupLog, func(name string) string {
+		if entry := r.initialManaged[name]; entry != nil && entry.Core != nil {
+			return fmt.Sprintf("%s@core:%p", entry.Plugin.TypedName().String(), entry.Core)
+		}
+		return ""
+	})
 }
 
 func (r *Runner) setupMetricsCollection(opts *runserver.Options) datalayer.EndpointFactory {
@@ -1201,16 +1213,14 @@ func (r *Runner) resolveDiscovery(rawConfig *configapiv1.EndpointPickerConfig) (
 // parseConfigurationPhaseTwo.
 func (r *Runner) setupPeerDiscovery(mgr ctrl.Manager, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string) error {
 	disc, err := r.resolvePeerDiscovery(rawConfig, poolNamespace)
-	if err != nil || disc == nil {
+	if err != nil {
 		return err
 	}
-
-	peerStore := statesync.NewMemoryPeerStore()
-	r.connectPeerStore(peerStore)
-	notifier := fwkdl.NewPeerNotifier(peerStore)
-	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
-		return disc.Start(ctx, notifier)
-	})))
+	r.peerDiscoveryCtrl = newPeerDiscoveryController(r.servingCtx, mgr)
+	if disc == nil {
+		return nil
+	}
+	return r.peerDiscoveryCtrl.setupInitial(disc, r.PluginHandle.CrossReplicaSyncer())
 }
 
 // resolvePeerDiscovery returns the PeerDiscovery plugin referenced by
@@ -1220,23 +1230,6 @@ func (r *Runner) setupPeerDiscovery(mgr ctrl.Manager, rawConfig *configapiv1.End
 // is not a PeerDiscovery, or a k8s-peer-discovery plugin outside poolNamespace.
 func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string) (fwkdl.PeerDiscovery, error) {
 	return resolvePeerDiscoveryFromHandle(rawConfig, r.PluginHandle, poolNamespace)
-}
-
-// connectPeerStore hands the peer set to the configured cross-replica syncer
-// when it consumes peers. A syncer backed by its own store does not implement
-// PeerConsumer, so discovery runs and the set stays unread; the log line says
-// so, because the peer set is then maintained for nothing.
-func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
-	syncer := r.PluginHandle.CrossReplicaSyncer()
-	consumer, ok := syncer.(fwkdl.PeerConsumer)
-	if !ok {
-		setupLog.Info("Peer discovery is configured but no cross-replica syncer consumes the peer set",
-			"syncerConfigured", syncer != nil)
-		return
-	}
-	consumer.SetPeerSource(source)
-	setupLog.Info("Connected the peer set to the cross-replica syncer",
-		"syncer", syncer.TypedName().String())
 }
 
 // initAdmissionControl builds the request admission controller, gated by the
@@ -1431,6 +1424,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 
 	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
 		return fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	r.seedInitialDataLayerOwnerTokens(eppConfig.DataConfig)
+	if err := r.dlRuntime.StartPollingSources(r.servingCtx); err != nil {
+		return fmt.Errorf("failed to start polling sources: %w", err)
 	}
 
 	if r.schedulerConfig == nil {

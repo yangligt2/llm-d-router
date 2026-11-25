@@ -157,13 +157,9 @@ type FamilyReader interface {
 // Without configured families, it parses the whole response while any bound extractor is not a
 // FamilyReader. The parser reads at most maxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
-	var (
-		filter   atomic.Pointer[familyFilter]
-		declared = slices.Clone(families)
-		opaque   bool
-	)
-	if len(declared) > 0 {
-		filter.Store(newFamilyFilter(declared))
+	var filter atomic.Pointer[familyFilter]
+	if len(families) > 0 {
+		filter.Store(newFamilyFilter(families))
 	}
 	parser := func(data io.Reader) (PrometheusMetricMap, error) {
 		data = io.LimitReader(data, maxResponseBytes)
@@ -172,22 +168,26 @@ func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, 
 		}
 		return parseMetrics(data)
 	}
-	// AppendExtractor serializes the observer calls.
-	observer := func(ext fwkplugin.Plugin) {
-		reader, ok := ext.(FamilyReader)
-		if !ok {
-			if len(families) == 0 {
-				opaque = true
-				filter.Store(nil)
+	observer := func(exts []fwkplugin.Plugin) {
+		declared := slices.Clone(families)
+		for _, ext := range exts {
+			reader, ok := ext.(FamilyReader)
+			if !ok {
+				if len(families) == 0 {
+					filter.Store(nil)
+					return
+				}
+				continue
 			}
-			return
+			declared = append(declared, reader.MetricFamilies()...)
 		}
-		declared = append(declared, reader.MetricFamilies()...)
-		if !opaque && len(declared) > 0 {
+		if len(declared) > 0 {
 			filter.Store(newFamilyFilter(declared))
+		} else {
+			filter.Store(nil)
 		}
 	}
-	return parser, http.WithExtractorObserver(observer)
+	return parser, http.WithExtractorsObserver(observer)
 }
 
 // sampleSuffixes are the suffixes of histogram and summary samples, which the text parser files

@@ -38,6 +38,7 @@ const PluginType = "kv-events-source"
 
 // consumer is a bound EventConsumer and the plugin that bound it.
 type consumer struct {
+	id    uint64
 	owner plugin.TypedName
 	events.EventConsumer
 }
@@ -47,15 +48,18 @@ type consumer struct {
 // the endpoint-notification-source and opens one subscriber per matching
 // endpoint.
 type Source struct {
-	typedName   plugin.TypedName
-	ctx         context.Context
-	config      *events.Config
-	selector    labels.Selector
-	pool        *events.Pool
-	subscribers *events.SubscriberManager
-	mu          sync.RWMutex
-	started     bool
-	consumers   []consumer
+	typedName       plugin.TypedName
+	ctx             context.Context
+	config          *events.Config
+	selector        labels.Selector
+	pool            *events.Pool
+	subscribers     *events.SubscriberManager
+	mu              sync.RWMutex
+	started         bool
+	staging         bool
+	nextConsumerID  uint64
+	consumers       []consumer
+	stagedConsumers []consumer
 	// resyncMu guards resyncs. Each endpoint's entry is read and written by
 	// the pool worker that owns the endpoint.
 	resyncMu sync.Mutex
@@ -66,27 +70,27 @@ type Source struct {
 // on a continuous stream.
 type resyncState struct {
 	// pending consumers failed and wait for the next resync.
-	pending map[int]bool
+	pending map[uint64]bool
 	// active consumers receive the running resync's rebuilt batches.
-	active map[int]bool
+	active map[uint64]bool
 	// skipThrough is the last shared sequence each resynced consumer's
 	// rebuild covers.
-	skipThrough map[int]uint64
+	skipThrough map[uint64]uint64
 }
 
-// delivers reports whether consumer i receives the batch from source.
-func (r *resyncState) delivers(i int, source events.EventSource) bool {
+// delivers reports whether consumer id receives the batch from source.
+func (r *resyncState) delivers(id uint64, source events.EventSource) bool {
 	if r == nil {
 		return !source.Resync
 	}
 	if source.Resync {
-		return r.active[i]
+		return r.active[id]
 	}
-	if through, ok := r.skipThrough[i]; ok {
+	if through, ok := r.skipThrough[id]; ok {
 		if source.Sequence <= through {
 			return false
 		}
-		delete(r.skipThrough, i)
+		delete(r.skipThrough, id)
 	}
 	return true
 }
@@ -152,19 +156,103 @@ func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
 }
 
 // AddConsumer delivers every endpoint's decoded stream to c. Consumers bind
-// before endpoint discovery starts; owner names the binding plugin in errors
-// and in the state dump.
+// before endpoint discovery starts or during a staged configuration reload;
+// owner names the binding plugin in errors and in the state dump.
 func (s *Source) AddConsumer(owner plugin.TypedName, c events.EventConsumer) error {
 	if c == nil {
 		return fmt.Errorf("%s bound a nil KV event consumer", owner)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.staging {
+		s.nextConsumerID++
+		s.stagedConsumers = append(s.stagedConsumers, consumer{id: s.nextConsumerID, owner: owner, EventConsumer: c})
+		return nil
+	}
 	if s.started {
 		return fmt.Errorf("%s bound a KV event consumer after endpoint discovery started", owner)
 	}
-	s.consumers = append(s.consumers, consumer{owner: owner, EventConsumer: c})
+	s.nextConsumerID++
+	s.consumers = append(s.consumers, consumer{id: s.nextConsumerID, owner: owner, EventConsumer: c})
 	return nil
+}
+
+// BeginConsumerStage opens a candidate consumer staging session on a live Source
+// so newly constructed consumers in a reload candidate can bind without mutating
+// active event delivery.
+func (s *Source) BeginConsumerStage() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.staging = true
+	s.stagedConsumers = nil
+}
+
+// AbortConsumerStage discards any consumers staged since BeginConsumerStage.
+func (s *Source) AbortConsumerStage() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.staging = false
+	s.stagedConsumers = nil
+}
+
+// CommitConsumerStage atomically reconciles bound consumers for a committed reload.
+// Consumers whose owner core is in retainedOwners and was not replaced during staging
+// keep their existing consumer ID and resync state; newly staged consumers are added
+// and marked pending for resync across active subscribers.
+func (s *Source) CommitConsumerStage(retainedOwners map[plugin.TypedName]bool) {
+	s.mu.Lock()
+	staged := s.stagedConsumers
+	s.staging = false
+	s.stagedConsumers = nil
+
+	stagedOwners := make(map[plugin.TypedName]bool, len(staged))
+	for _, c := range staged {
+		stagedOwners[c.owner] = true
+	}
+
+	removedIDs := make(map[uint64]bool)
+	next := make([]consumer, 0, len(s.consumers)+len(staged))
+	for _, c := range s.consumers {
+		if retainedOwners[c.owner] && !stagedOwners[c.owner] {
+			next = append(next, c)
+		} else {
+			removedIDs[c.id] = true
+		}
+	}
+	addedIDs := make([]uint64, 0, len(staged))
+	for _, c := range staged {
+		next = append(next, c)
+		addedIDs = append(addedIDs, c.id)
+	}
+	s.consumers = next
+
+	var sourceEndpoints []string
+	if s.started && len(addedIDs) > 0 && s.subscribers != nil {
+		sourceEndpoints = s.subscribers.ActiveSourceEndpoints()
+	}
+
+	if len(removedIDs) > 0 || len(sourceEndpoints) > 0 {
+		s.resyncMu.Lock()
+		for _, state := range s.resyncs {
+			for id := range removedIDs {
+				delete(state.pending, id)
+				delete(state.active, id)
+				delete(state.skipThrough, id)
+			}
+		}
+		for _, ep := range sourceEndpoints {
+			state := s.resyncStateLocked(ep, true)
+			for _, id := range addedIDs {
+				state.pending[id] = true
+			}
+		}
+		s.resyncMu.Unlock()
+	}
+	s.mu.Unlock()
+
+	for _, ep := range sourceEndpoints {
+		s.subscribers.RequestResync(ep)
+	}
 }
 
 // maxDumpSubscribers bounds the DumpState payload on large deployments.
@@ -237,6 +325,16 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 		socket(cfg.SocketPort), replay, snapshot, s.config.TopicFilter, true)
 }
 
+func consumerKey(index int, c consumer) uint64 {
+	if c.id != 0 {
+		return c.id
+	}
+	if index <= 0 {
+		return uint64(1) << 63
+	}
+	return (uint64(1) << 63) | uint64(index)
+}
+
 // ProcessEvents delivers a batch to every consumer. A resync batch reaches
 // only the consumers being resynced, which skip shared batches the rebuild
 // covers.
@@ -245,7 +343,8 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 	defer s.mu.RUnlock()
 	state := s.resyncState(source.Endpoint, false)
 	for i, c := range s.consumers {
-		if !state.delivers(i, source) {
+		cid := consumerKey(i, c)
+		if !state.delivers(cid, source) {
 			continue
 		}
 		if err := invoke(func() error { return c.ProcessEvents(ctx, source, batch) }); err != nil {
@@ -257,9 +356,9 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 			// reset consumer gets its state back from a rebuild of the endpoint.
 			// It leaves a running resync, whose earlier batches it dropped.
 			state = s.resyncState(source.Endpoint, true)
-			delete(state.active, i)
-			delete(state.skipThrough, i)
-			state.pending[i] = true
+			delete(state.active, cid)
+			delete(state.skipThrough, cid)
+			state.pending[cid] = true
 			s.subscribers.RequestResync(source.Endpoint)
 		}
 	}
@@ -273,20 +372,20 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var targets map[int]bool
+	var targets map[uint64]bool
 	if source.Resync {
 		state := s.resyncState(source.Endpoint, true)
 		if source.ResyncAborted {
-			targets, state.active = state.active, map[int]bool{}
+			targets, state.active = state.active, map[uint64]bool{}
 		} else {
-			targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
+			targets, state.active, state.pending = state.pending, state.pending, map[uint64]bool{}
 		}
-		for i := range targets {
+		for id := range targets {
 			if source.ResyncAborted {
-				state.pending[i] = true
-				delete(state.skipThrough, i)
+				state.pending[id] = true
+				delete(state.skipThrough, id)
 			} else {
-				state.skipThrough[i] = source.Sequence
+				state.skipThrough[id] = source.Sequence
 			}
 		}
 	} else {
@@ -296,7 +395,8 @@ func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	}
 	var errs []error
 	for i, c := range s.consumers {
-		if source.Resync && !targets[i] {
+		cid := consumerKey(i, c)
+		if source.Resync && !targets[cid] {
 			continue
 		}
 		if err := invoke(func() error { return c.Reset(ctx, source) }); err != nil {
@@ -311,12 +411,16 @@ func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 func (s *Source) resyncState(endpoint string, create bool) *resyncState {
 	s.resyncMu.Lock()
 	defer s.resyncMu.Unlock()
+	return s.resyncStateLocked(endpoint, create)
+}
+
+func (s *Source) resyncStateLocked(endpoint string, create bool) *resyncState {
 	state := s.resyncs[endpoint]
 	if state == nil && create {
 		if s.resyncs == nil {
 			s.resyncs = map[string]*resyncState{}
 		}
-		state = &resyncState{pending: map[int]bool{}, active: map[int]bool{}, skipThrough: map[int]uint64{}}
+		state = &resyncState{pending: map[uint64]bool{}, active: map[uint64]bool{}, skipThrough: map[uint64]uint64{}}
 		s.resyncs[endpoint] = state
 	}
 	return state

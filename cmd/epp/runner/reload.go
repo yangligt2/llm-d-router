@@ -47,6 +47,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
+	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -762,6 +763,27 @@ func (cm *ConfigManager) Reload(ctx context.Context, content []byte) error {
 		return fail(metrics.ConfigReloadResultBootstrapOnly, err)
 	}
 
+	var activeKVSources []*srckvevents.Source
+	seenKVSource := make(map[*srckvevents.Source]bool)
+	for _, entry := range active.ManagedPlugins {
+		if entry == nil {
+			continue
+		}
+		if kvSrc, ok := entry.Plugin.(*srckvevents.Source); ok && !seenKVSource[kvSrc] {
+			seenKVSource[kvSrc] = true
+			kvSrc.BeginConsumerStage()
+			activeKVSources = append(activeKVSources, kvSrc)
+		}
+	}
+	kvCommitted := false
+	defer func() {
+		if !kvCommitted {
+			for _, kvSrc := range activeKVSources {
+				kvSrc.AbortConsumerStage()
+			}
+		}
+	}()
+
 	nextGen := active.Generation + 1
 	staged, err := cm.runner.compilePhaseTwo(
 		cm.runner.servingCtx,
@@ -786,9 +808,21 @@ func (cm *ConfigManager) Reload(ctx context.Context, content []byte) error {
 		return fail(metrics.ConfigReloadResultInvalid, err)
 	}
 
-	if staged.dataLayerSpec != active.DataLayerSpec {
-		staged.stagePool.Abort()
-		return fail(metrics.ConfigReloadResultBootstrapOnly, fmt.Errorf("%w: dataLayer", ErrBootstrapOnlyChange))
+	dlChanged := staged.dataLayerSpec != active.DataLayerSpec
+	var dlPlan *datalayer.CompiledPlan
+	var candidatePeerDisc fwkdl.PeerDiscovery
+	if !staged.bootstrapSpec.endpointDiscoveryEnabled {
+		candidatePeerDisc, _ = resolvePeerDiscoveryFromHandle(staged.effectiveConfig, staged.handle, cm.poolNamespace)
+	}
+	if dlChanged && cm.runner.dlRuntime != nil {
+		ownerToken := func(name string) string {
+			return pluginCoreToken(staged.handle.Plugin(name), staged.stagePool)
+		}
+		dlPlan, err = cm.runner.dlRuntime.Compile(staged.eppCfg.DataConfig, staged.pendingRegs, logger, ownerToken)
+		if err != nil {
+			staged.stagePool.Abort()
+			return fail(metrics.ConfigReloadResultInvalid, err)
+		}
 	}
 
 	// Stage 2: WarmAndVerify.
@@ -796,13 +830,67 @@ func (cm *ConfigManager) Reload(ctx context.Context, content []byte) error {
 		staged.stagePool.Abort()
 		return fail(metrics.ConfigReloadResultInvalid, err)
 	}
+	var stagedPeers *stagedPeerDiscovery
+	if dlChanged && cm.runner.peerDiscoveryCtrl != nil {
+		stagedPeers, err = cm.runner.peerDiscoveryCtrl.stage(ctx, candidatePeerDisc, cm.readinessTimeout)
+		if err != nil {
+			staged.stagePool.Abort()
+			if errors.Is(err, context.DeadlineExceeded) {
+				return fail(metrics.ConfigReloadResultReadinessTimeout, err)
+			}
+			return fail(metrics.ConfigReloadResultInvalid, err)
+		}
+	}
+	peersCommitted := false
+	defer func() {
+		if !peersCommitted {
+			stagedPeers.abort()
+		}
+	}()
+
+	if dlPlan != nil {
+		if err := cm.runner.dlRuntime.WarmAndVerifyPlan(ctx, dlPlan, cm.readinessTimeout); err != nil {
+			staged.stagePool.Abort()
+			if errors.Is(err, context.DeadlineExceeded) {
+				return fail(metrics.ConfigReloadResultReadinessTimeout, err)
+			}
+			return fail(metrics.ConfigReloadResultInvalid, err)
+		}
+	}
 	if err := waitForPluginReadiness(ctx, staged.stagePool.NewlyCreatedPlugins(), cm.readinessTimeout); err != nil {
+		if dlPlan != nil {
+			cm.runner.dlRuntime.AbortPlan(dlPlan)
+		}
 		staged.stagePool.Abort()
 		return fail(metrics.ConfigReloadResultReadinessTimeout, err)
 	}
 
 	// Stage 3: Commit.
 	committedManaged, diff := staged.stagePool.Commit()
+
+	if len(activeKVSources) > 0 {
+		retainedOwners := make(map[fwkplugin.TypedName]bool, len(committedManaged))
+		for name, mp := range committedManaged {
+			if prev := active.ManagedPlugins[name]; prev != nil && mp.Core != nil && mp.Core == prev.Core {
+				retainedOwners[mp.Plugin.TypedName()] = true
+			}
+		}
+		for _, kvSrc := range activeKVSources {
+			kvSrc.CommitConsumerStage(retainedOwners)
+		}
+	}
+	kvCommitted = true
+
+	if stagedPeers != nil {
+		stagedPeers.commit(staged.handle.CrossReplicaSyncer())
+	}
+	peersCommitted = true
+
+	if dlPlan != nil {
+		if err := cm.runner.dlRuntime.CommitPlan(cm.runner.servingCtx, dlPlan, logger); err != nil {
+			logger.Error(err, "Failed to commit datalayer reconfiguration")
+		}
+	}
 
 	scheduler := scheduling.NewSchedulerWithConfig(staged.eppCfg.SchedulerConfig)
 	var admissionController requestcontrol.AdmissionController

@@ -103,6 +103,8 @@ func bootReloadTestRunner(t *testing.T, opts *runserver.Options) (*Runner, datas
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	require.NoError(t, err)
+	require.NoError(t, r.dlRuntime.Configure(eppConfig.DataConfig, setupLog))
+	r.seedInitialDataLayerOwnerTokens(eppConfig.DataConfig)
 
 	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig))
 

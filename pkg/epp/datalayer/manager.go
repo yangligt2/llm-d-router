@@ -213,6 +213,16 @@ func (cm *collectorManager) Register(key types.NamespacedName, c *Collector) boo
 	return !loaded
 }
 
+// Get returns the collector registered for key, if any.
+func (cm *collectorManager) Get(key types.NamespacedName) (*Collector, bool) {
+	v, ok := cm.m.Load(key)
+	if !ok {
+		return nil, false
+	}
+	c, _ := v.(*Collector)
+	return c, c != nil
+}
+
 // Remove deletes and returns the collector for key.
 func (cm *collectorManager) Remove(key types.NamespacedName) (*Collector, bool) {
 	v, ok := cm.m.LoadAndDelete(key)

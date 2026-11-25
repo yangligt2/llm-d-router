@@ -225,3 +225,23 @@ func (sm *SubscriberManager) GetActiveSubscribers() ([]string, []string) {
 	}
 	return identifiers, endpoints
 }
+
+// ActiveSourceEndpoints returns deduplicated non-empty serving source endpoints across active subscribers.
+func (sm *SubscriberManager) ActiveSourceEndpoints() []string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+
+	seen := make(map[string]struct{}, len(sm.subscribers))
+	endpoints := make([]string, 0, len(sm.subscribers))
+	for _, entry := range sm.subscribers {
+		if entry.sourceEndpoint == "" {
+			continue
+		}
+		if _, exists := seen[entry.sourceEndpoint]; exists {
+			continue
+		}
+		seen[entry.sourceEndpoint] = struct{}{}
+		endpoints = append(endpoints, entry.sourceEndpoint)
+	}
+	return endpoints
+}
