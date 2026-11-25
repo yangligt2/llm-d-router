@@ -110,6 +110,11 @@ func NewPod(gpuSlots, cpuSlots int) *Pod {
 	return p
 }
 
+// GPUSlots returns the configured GPU slot count.
+func (p *Pod) GPUSlots() int {
+	return p.gpu
+}
+
 // SetCapacity changes the tier sizes, forgetting idle adapters that no longer fit.
 func (p *Pod) SetCapacity(gpuSlots, cpuSlots int) {
 	p.gpu = max(gpuSlots, 1)

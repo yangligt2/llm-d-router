@@ -487,7 +487,7 @@ func TestTTFTByDecision(t *testing.T) {
 					"TTFT count and sum by outcome and cost_margin")
 			}
 
-			_, err := plugin.ReadPluginStateKey[*decisionState](recorder.pluginState, "req-1", decisionStateKey)
+			_, err := plugin.ReadPluginStateKey[*decisionState](recorder.pluginState(), "req-1", decisionStateKey)
 			if test.name == "stream still open" {
 				assert.NoError(t, err, "the decision stays until the stream ends")
 			} else {
@@ -507,8 +507,8 @@ func TestTTFTByDecisionSurvivesStateExpiry(t *testing.T) {
 	recorder := newTTFTRecorder(t, `{"ttftByDecision": true}`)
 	janitorCtx, stopJanitor := context.WithCancel(context.Background())
 	t.Cleanup(stopJanitor)
-	recorder.pluginState = plugin.NewPluginState(janitorCtx,
-		plugin.WithStalenessThreshold(50*time.Millisecond), plugin.WithCleanupInterval(10*time.Millisecond))
+	recorder.core.ps.Store(plugin.NewPluginState(janitorCtx,
+		plugin.WithStalenessThreshold(50*time.Millisecond), plugin.WithCleanupInterval(10*time.Millisecond)))
 	preRequestOn := func(ctx context.Context, id string) *scheduling.InferenceRequest {
 		request := preRequest(recorder.Producer, id, peer("10.0.0.2", 48))
 		require.NoError(t, recorder.PreRequest(ctx, request, decodeOnly(endpoint(recorder.Producer, "pod-a", "10.0.0.1", 1))))
@@ -534,7 +534,7 @@ func TestTTFTByDecisionSurvivesStateExpiry(t *testing.T) {
 	endLeaked()
 	// LastAccessTime does not refresh the entry, so polling cannot keep it alive.
 	require.Eventually(t, func() bool {
-		_, ok := recorder.pluginState.LastAccessTime("req-leaked")
+		_, ok := recorder.pluginState().LastAccessTime("req-leaked")
 		return !ok
 	}, time.Second, 10*time.Millisecond, "the janitor reclaims the decision of an ended stream")
 }

@@ -135,7 +135,7 @@ func TestMetricRevisionSelectionDeletesRemovedRevision(t *testing.T) {
 		screenedRevision(t, screener, request, candidateRevisions("v1", "v2"))
 	}
 
-	handler := &podNotificationHandler{screener: screener}
+	handler := &podNotificationHandler{core: screener.rolloutCore}
 	for _, pod := range []*corev1.Pod{v1Prefill, v1Decode} {
 		if err := handler.Extract(context.Background(), podEvent(t, pod, fwkdl.EventDelete)); err != nil {
 			t.Fatal(err)
@@ -198,7 +198,7 @@ func TestMetricRevisionGatingShareDeletesRemovedRevision(t *testing.T) {
 		t.Fatalf("want 2 revision series, got %d", got)
 	}
 
-	handler := &podNotificationHandler{screener: screener}
+	handler := &podNotificationHandler{core: screener.rolloutCore}
 	for _, pod := range []*corev1.Pod{v1Prefill, v1Decode} {
 		if err := handler.Extract(context.Background(), podEvent(t, pod, fwkdl.EventDelete)); err != nil {
 			t.Fatal(err)

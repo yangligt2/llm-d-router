@@ -140,21 +140,33 @@ func (w *recentWindow) forget(endpointID string) {
 	delete(w.pending, endpointID)
 }
 
+func (w *recentWindow) setMax(max int) {
+	if max <= 0 {
+		max = defaultLRUCapacityPerServer
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.max = max
+	for _, buf := range w.pending {
+		buf.evict(w.max)
+	}
+}
+
 // removePrompt drops one prompt's hashes from endpointID's buffer so a request
 // that failed stops being published to peers. hashes are normalized with the
-// same head-cap record applies, so a recording that was capped is still
-// matched. A prompt already trimmed out by a later record is a no-op.
+// same cap record applies, so a recording that was capped is still matched.
+// A prompt already trimmed out by a later record is a no-op.
 func (w *recentWindow) removePrompt(endpointID string, hashes []blockHash) {
 	if len(hashes) == 0 {
 		return
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	prompt := hashes
 	if len(prompt) > w.max {
 		prompt = prompt[:w.max]
 	}
 	key := promptKey(prompt)
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	buf := w.pending[endpointID]
 	if buf == nil {
 		return

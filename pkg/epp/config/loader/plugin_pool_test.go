@@ -25,6 +25,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -202,4 +203,153 @@ func TestStagePoolReuseReloadAndOutOfOrderRetire(t *testing.T) {
 	gatheredAfterPrune, err := promReg.Gather()
 	require.NoError(t, err)
 	assert.Empty(t, gatheredAfterPrune)
+}
+
+type reloadableTestCore struct {
+	ctx       context.Context
+	handle    fwkplugin.Handle
+	closed    atomic.Bool
+	limit     atomic.Int64
+	warmEntry atomic.Int64
+}
+
+type reloadableTestPlugin struct {
+	typedName fwkplugin.TypedName
+	blockSize int
+	weight    int
+	core      *reloadableTestCore
+}
+
+func (p *reloadableTestPlugin) TypedName() fwkplugin.TypedName { return p.typedName }
+
+func (p *reloadableTestPlugin) Close() error {
+	p.core.closed.Store(true)
+	return nil
+}
+
+func (p *reloadableTestPlugin) Reload(params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	var cfg struct {
+		BlockSize int   `json:"blockSize"`
+		Weight    int   `json:"weight"`
+		Limit     int64 `json:"limit"`
+	}
+	if params != nil {
+		if err := params.Decode(&cfg); err != nil {
+			return nil, nil, err
+		}
+	}
+	if cfg.BlockSize != p.blockSize {
+		return nil, nil, fwkplugin.ErrReloadFallbackToFactory
+	}
+	next := &reloadableTestPlugin{
+		typedName: p.typedName,
+		blockSize: cfg.BlockSize,
+		weight:    cfg.Weight,
+		core:      p.core,
+	}
+	_ = handle.Context()
+	return next, func() {
+		p.core.limit.Store(cfg.Limit)
+	}, nil
+}
+
+func TestStagePoolReloadableCommitAbortAndFallback(t *testing.T) {
+	const reloadableType = "pool-test-reloadable"
+	fwkplugin.Register(reloadableType, fwkplugin.StabilityBeta, func(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		var cfg struct {
+			BlockSize int   `json:"blockSize"`
+			Weight    int   `json:"weight"`
+			Limit     int64 `json:"limit"`
+		}
+		if params != nil {
+			if err := params.Decode(&cfg); err != nil {
+				return nil, err
+			}
+		}
+		core := &reloadableTestCore{
+			ctx:    handle.Context(),
+			handle: handle,
+		}
+		core.limit.Store(cfg.Limit)
+		return &reloadableTestPlugin{
+			typedName: fwkplugin.TypedName{Type: reloadableType, Name: name},
+			blockSize: cfg.BlockSize,
+			weight:    cfg.Weight,
+			core:      core,
+		}, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, reloadableType)
+		delete(fwkplugin.RegistryMetadata, reloadableType)
+	})
+
+	promReg := prometheus.NewRegistry()
+	metricsMgr := NewMetricsManager(promReg)
+
+	// Gen 1: construct and populate warm state on core.
+	h1 := fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName {
+		return []types.NamespacedName{{Namespace: "ns", Name: "pod-1"}}
+	})
+	pool1 := NewStagePool(t.Context(), 1, nil, metricsMgr.BeginStage())
+	raw1, err := pool1.Resolve("stateful", reloadableType, json.RawMessage(`{"blockSize":64,"weight":1,"limit":10}`), h1)
+	require.NoError(t, err)
+	gen1, _ := pool1.Commit()
+	p1 := raw1.(*reloadableTestPlugin)
+	p1.core.warmEntry.Store(42)
+
+	// Aborted Stage: CommitFunc must NOT execute, leaving shared core.limit == 10.
+	hAbort := fwkplugin.NewEppHandle(t.Context(), nil)
+	poolAbort := NewStagePool(t.Context(), 2, gen1, metricsMgr.BeginStage())
+	_, err = poolAbort.Resolve("stateful", reloadableType, json.RawMessage(`{"blockSize":64,"weight":2,"limit":99}`), hAbort)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), p1.core.limit.Load(), "CommitFunc must not fire before Commit")
+	poolAbort.Abort()
+	assert.Equal(t, int64(10), p1.core.limit.Load(), "Abort must discard CommitFunc")
+	assert.NoError(t, p1.core.ctx.Err())
+
+	// Gen 2: compatible parameter change shares core, runs CommitFunc on Commit, and updates runtime PodList.
+	h2 := fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName {
+		return []types.NamespacedName{{Namespace: "ns", Name: "pod-1"}, {Namespace: "ns", Name: "pod-2"}}
+	})
+	pool2 := NewStagePool(t.Context(), 2, gen1, metricsMgr.BeginStage())
+	raw2, err := pool2.Resolve("stateful", reloadableType, json.RawMessage(`{"blockSize":64,"weight":5,"limit":25}`), h2)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), p1.core.limit.Load(), "CommitFunc deferred until Commit")
+	gen2, diff2 := pool2.Commit()
+	assert.Equal(t, []string{"stateful"}, diff2.Reloaded)
+	assert.Equal(t, uint64(1), gen2["stateful"].SinceGeneration)
+	assert.Same(t, gen1["stateful"].Core, gen2["stateful"].Core)
+
+	p2 := raw2.(*reloadableTestPlugin)
+	assert.Same(t, p1.core, p2.core)
+	assert.Equal(t, int64(42), p2.core.warmEntry.Load())
+	assert.Equal(t, int64(25), p2.core.limit.Load())
+	assert.Len(t, p1.core.handle.PodList(), 2, "shared core handle must read Gen 2 PodList")
+
+	// Retiring Gen 1 must NOT cancel shared core context because Gen 2 still holds it.
+	ReleaseManagedPlugins(gen1)
+	assert.NoError(t, p1.core.ctx.Err())
+	assert.False(t, p1.core.closed.Load())
+
+	// Gen 3: geometric blockSize change returns ErrReloadFallbackToFactory -> fresh core!
+	h3 := fwkplugin.NewEppHandle(t.Context(), nil)
+	pool3 := NewStagePool(t.Context(), 3, gen2, metricsMgr.BeginStage())
+	raw3, err := pool3.Resolve("stateful", reloadableType, json.RawMessage(`{"blockSize":128,"weight":5,"limit":30}`), h3)
+	require.NoError(t, err)
+	gen3, diff3 := pool3.Commit()
+	assert.Equal(t, []string{"stateful"}, diff3.Reloaded)
+	assert.NotSame(t, gen2["stateful"].Core, gen3["stateful"].Core)
+
+	p3 := raw3.(*reloadableTestPlugin)
+	assert.NotSame(t, p2.core, p3.core)
+	assert.Equal(t, int64(0), p3.core.warmEntry.Load())
+
+	// Retiring Gen 2 now cancels and closes the first core while keeping Gen 3's core alive.
+	ReleaseManagedPlugins(gen2)
+	assert.ErrorIs(t, p2.core.ctx.Err(), context.Canceled)
+	assert.True(t, p2.core.closed.Load())
+	assert.NoError(t, p3.core.ctx.Err())
+
+	ReleaseManagedPlugins(gen3)
+	assert.ErrorIs(t, p3.core.ctx.Err(), context.Canceled)
 }

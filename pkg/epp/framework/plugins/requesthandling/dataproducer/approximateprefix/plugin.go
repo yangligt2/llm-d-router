@@ -62,12 +62,13 @@ const (
 var minBlockSizeTokens = 64
 
 var (
-	_ fwkrh.DataProducer                = &dataProducer{}
-	_ fwkrh.PreRequest                  = &dataProducer{}
-	_ fwkrh.ResponseBodyProcessor       = &dataProducer{}
-	_ plugin.StateDumper                = &dataProducer{}
+	_ fwkrh.DataProducer                = (*dataProducer)(nil)
+	_ fwkrh.PreRequest                  = (*dataProducer)(nil)
+	_ fwkrh.ResponseBodyProcessor       = (*dataProducer)(nil)
+	_ plugin.StateDumper                = (*dataProducer)(nil)
+	_ plugin.Reloadable                 = (*dataProducer)(nil)
 	_ datalayer.EndpointExtractor       = (*dataProducer)(nil)
-	_ datalayer.Registrant              = &dataProducer{}
+	_ datalayer.Registrant              = (*dataProducer)(nil)
 	_ datalayer.CrossReplicaContributor = (*dataProducer)(nil)
 )
 
@@ -76,18 +77,10 @@ var (
 // response can remove the entries.
 const indexUpdateStateKey plugin.StateKey = "indexUpdate"
 
-// dataProducer is a plugin that produces data consumed by approx prefix cache aware scheduling.
-type dataProducer struct {
-	typedName             plugin.TypedName
-	config                config
-	handle                plugin.Handle
-	indexerInst           indexerInterface
-	pluginState           *plugin.PluginState
-	wg                    sync.WaitGroup // Used for waiting on async cache updates in tests.
-	dk                    plugin.DataKey
-	syncHashDK            plugin.DataKey
-	syncCrossReplicaState bool
-	recent                *recentWindow
+type approxCore struct {
+	indexerInst indexerInterface
+	pluginState *plugin.PluginState
+	recent      *recentWindow
 	// registeredEndpoints maps endpointID to the Endpoint pointer last seen on
 	// AddOrUpdate so Extract can ignore stale deletes for a replaced object.
 	registeredEndpoints sync.Map
@@ -97,6 +90,18 @@ type dataProducer struct {
 	// the map stays bounded and prompts that leave and return can be re-indexed.
 	// Values are *mergedKeySet.
 	peerMerged sync.Map
+}
+
+// dataProducer is a plugin that produces data consumed by approx prefix cache aware scheduling.
+type dataProducer struct {
+	*approxCore
+	typedName             plugin.TypedName
+	config                config
+	handle                plugin.Handle
+	wg                    sync.WaitGroup // Used for waiting on async cache updates in tests.
+	dk                    plugin.DataKey
+	syncHashDK            plugin.DataKey
+	syncCrossReplicaState bool
 	// estimateTokens is set during startup dependency validation when the
 	// token-producer this plugin consumes is the estimate backend.
 	estimateTokens atomic.Bool
@@ -143,7 +148,7 @@ func (p *dataProducer) DumpState() (json.RawMessage, error) {
 
 func (p *dataProducer) snapshotState() prefixIndexState {
 	state := prefixIndexState{MaxPods: maxDebugDumpPods}
-	if p.indexerInst == nil {
+	if p.approxCore == nil || p.indexerInst == nil {
 		return state
 	}
 
@@ -193,27 +198,40 @@ func (p *dataProducer) Consumes() plugin.DataDependencies {
 	return deps
 }
 
+func validateConfig(config config) error {
+	if !config.AutoTune && config.BlockSizeTokens <= 0 {
+		return fmt.Errorf("invalid configuration: BlockSizeTokens must be > 0 when AutoTune is disabled (current value: %d)", config.BlockSizeTokens)
+	}
+	if config.MaxPrefixTokensToMatch < 0 {
+		return fmt.Errorf("invalid configuration: MaxPrefixTokensToMatch must be >= 0 (current value: %d)", config.MaxPrefixTokensToMatch)
+	}
+	if config.MaxPrefixBlocksToMatch < 0 {
+		return fmt.Errorf("invalid configuration: MaxPrefixBlocksToMatch must be >= 0 (current value: %d)", config.MaxPrefixBlocksToMatch)
+	}
+	for _, tier := range config.CapacityTiers {
+		if tier != capacityTierHBM && tier != capacityTierCPU {
+			return fmt.Errorf("invalid configuration: CapacityTiers entries must be %q or %q (current value: %q)", capacityTierHBM, capacityTierCPU, tier)
+		}
+	}
+	return nil
+}
+
+func effectiveBlockSizeTokens(n int) int {
+	if n > 0 {
+		return max(n, minBlockSizeTokens)
+	}
+	return n
+}
+
 // newDataProducer returns a new DataProducer plugin.
 func newDataProducer(ctx context.Context, name string, config config, handle plugin.Handle) (*dataProducer, error) {
 	log.FromContext(ctx).V(logutil.DEFAULT).Info("Prefix DataProducer initialized", "config", config)
 
-	// Note: 'blockSize' deprecation handling lives in ApproxPrefixCacheFactory so it
+	// Note: 'blockSize' deprecation handling lives in decodeConfig so it
 	// applies to JSON-decoded configs uniformly with the strict-parsing policy (#1068).
 	// Direct callers of newDataProducer are expected to populate BlockSizeTokens.
-
-	if !config.AutoTune && config.BlockSizeTokens <= 0 {
-		return nil, fmt.Errorf("invalid configuration: BlockSizeTokens must be > 0 when AutoTune is disabled (current value: %d)", config.BlockSizeTokens)
-	}
-	if config.MaxPrefixTokensToMatch < 0 {
-		return nil, fmt.Errorf("invalid configuration: MaxPrefixTokensToMatch must be >= 0 (current value: %d)", config.MaxPrefixTokensToMatch)
-	}
-	if config.MaxPrefixBlocksToMatch < 0 {
-		return nil, fmt.Errorf("invalid configuration: MaxPrefixBlocksToMatch must be >= 0 (current value: %d)", config.MaxPrefixBlocksToMatch)
-	}
-	for _, tier := range config.CapacityTiers {
-		if tier != capacityTierHBM && tier != capacityTierCPU {
-			return nil, fmt.Errorf("invalid configuration: CapacityTiers entries must be %q or %q (current value: %q)", capacityTierHBM, capacityTierCPU, tier)
-		}
+	if err := validateConfig(config); err != nil {
+		return nil, err
 	}
 	if handle == nil {
 		return nil, errors.New("plugin handle is required")
@@ -244,18 +262,20 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 	maxSynced := syncedHashBudget(config)
 
 	p := &dataProducer{
+		approxCore: &approxCore{
+			indexerInst: indexer,
+			pluginState: plugin.NewPluginState(ctx),
+			recent:      newRecentWindow(maxSynced),
+		},
 		typedName: plugin.TypedName{
 			Type: ApproxPrefixCachePluginType,
 			Name: name,
 		},
 		config:                config,
 		handle:                handle,
-		indexerInst:           indexer,
-		pluginState:           plugin.NewPluginState(ctx),
 		dk:                    attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
 		syncHashDK:            attrprefix.PrefixHashSetDataKey.WithNonEmptyProducerName(name),
 		syncCrossReplicaState: syncCrossReplicaState,
-		recent:                newRecentWindow(maxSynced),
 	}
 
 	go p.CleanUpInactivePods(ctx, handle)
@@ -323,11 +343,17 @@ func (p *dataProducer) CleanUpInactivePods(ctx context.Context, handle plugin.Ha
 
 // indexer returns the shared indexer.
 func (p *dataProducer) indexer() indexerInterface {
+	if p.approxCore == nil {
+		return nil
+	}
 	return p.indexerInst
 }
 
 // PluginState returns the shared plugin state.
 func (p *dataProducer) PluginState() *plugin.PluginState {
+	if p.approxCore == nil {
+		return nil
+	}
 	return p.pluginState
 }
 
@@ -907,12 +933,11 @@ func (p *dataProducer) resolveMaxBlocks(blockSize int) int {
 	return p.config.MaxPrefixBlocksToMatch
 }
 
-// ApproxPrefixCacheFactory is the factory function for the prefix cache data producer plugin.
-func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+func decodeConfig(ctx context.Context, rawParameters *json.Decoder) (config, error) {
 	parameters := defaultConfig
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&parameters); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal prefix cache parameters: %w", err)
+			return config{}, fmt.Errorf("failed to unmarshal prefix cache parameters: %w", err)
 		}
 	}
 
@@ -920,24 +945,105 @@ func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle p
 	// 'blockSizeTokens'. Removed (truly unknown) fields are rejected by the
 	// strict decoder above. See #1068.
 	if parameters.BlockSize > 0 {
-		log.FromContext(handle.Context()).V(logutil.DEFAULT).Info(
-			"'blockSize' is deprecated; use 'blockSizeTokens' instead",
-			"blockSize", parameters.BlockSize,
-		)
+		if ctx != nil {
+			log.FromContext(ctx).V(logutil.DEFAULT).Info(
+				"'blockSize' is deprecated; use 'blockSizeTokens' instead",
+				"blockSize", parameters.BlockSize,
+			)
+		}
 		if parameters.BlockSizeTokens == defaultBlockSizeTokens {
-			// BlockSizeTokens left at its default — map the deprecated value into it.
 			parameters.BlockSizeTokens = parameters.BlockSize
 		}
 		parameters.BlockSize = 0
 	}
+	return parameters, nil
+}
 
-	// pluginState will be initialized by newDataProducer as we pass nil here.
-	p, err := newDataProducer(handle.Context(), name, parameters, handle)
+// ApproxPrefixCacheFactory is the factory function for the prefix cache data producer plugin.
+func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+	var ctx context.Context
+	if handle != nil {
+		ctx = handle.Context()
+	}
+	parameters, err := decodeConfig(ctx, rawParameters)
+	if err != nil {
+		return nil, err
+	}
+
+	p, err := newDataProducer(ctx, name, parameters, handle)
 	if err != nil {
 		return nil, err
 	}
 
 	return p, nil
+}
+
+// Reload updates capacity, matching bounds, and P/D indexing flags while
+// preserving the live per-pod block-hash LRU and cross-replica recent window.
+func (p *dataProducer) Reload(rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	var ctx context.Context
+	if handle != nil {
+		ctx = handle.Context()
+	}
+	newCfg, err := decodeConfig(ctx, rawParameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateConfig(newCfg); err != nil {
+		return nil, nil, err
+	}
+	if handle == nil {
+		return nil, nil, errors.New("plugin handle is required")
+	}
+
+	syncCrossReplicaState := true
+	if newCfg.SyncCrossReplicaState != nil {
+		syncCrossReplicaState = *newCfg.SyncCrossReplicaState
+	}
+	if newCfg.AutoTune != p.config.AutoTune ||
+		effectiveBlockSizeTokens(newCfg.BlockSizeTokens) != effectiveBlockSizeTokens(p.config.BlockSizeTokens) ||
+		syncCrossReplicaState != p.syncCrossReplicaState {
+		return nil, nil, plugin.ErrReloadFallbackToFactory
+	}
+
+	if handle.Metrics() != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, nil, err
+		}
+	}
+	prefixmetrics.Register()
+
+	if newCfg.BlockSizeTokens > 0 && newCfg.BlockSizeTokens < minBlockSizeTokens && ctx != nil {
+		log.FromContext(ctx).Info(
+			"WARNING: configured blockSizeTokens is below the recommended minimum, overriding it.",
+			"blockSizeTokens", newCfg.BlockSizeTokens,
+			"minimum", minBlockSizeTokens,
+			"issue", "https://github.com/llm-d/llm-d-router/issues/1158",
+		)
+	}
+
+	next := &dataProducer{
+		approxCore:            p.approxCore,
+		typedName:             p.typedName,
+		config:                newCfg,
+		handle:                handle,
+		dk:                    p.dk,
+		syncHashDK:            p.syncHashDK,
+		syncCrossReplicaState: syncCrossReplicaState,
+	}
+	core := p.approxCore
+	commitFn := func() {
+		if core == nil {
+			return
+		}
+		if idx, ok := core.indexerInst.(*indexer); ok {
+			idx.setDefaultLRUSize(newCfg.LRUCapacityPerServer)
+		}
+		if core.recent != nil {
+			core.recent.setMax(syncedHashBudget(newCfg))
+		}
+	}
+	return next, commitFn, nil
 }
 
 // RequestAbandoned releases the per-request state when the request is abandoned

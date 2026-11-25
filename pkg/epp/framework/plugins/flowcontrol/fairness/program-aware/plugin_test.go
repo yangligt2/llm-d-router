@@ -267,7 +267,7 @@ func TestPreRequest_NoFairnessID_FallsBackToDefault(t *testing.T) {
 	p := &ProgramAwarePlugin{}
 	_ = p.PreRequest(context.Background(), req, nil)
 
-	got, ok := p.programMetrics.Load(reqcommon.DefaultFairnessID)
+	got, ok := p.getCore().programMetrics.Load(reqcommon.DefaultFairnessID)
 	require.True(t, ok, "default fairness ID entry should be created")
 	m, ok := got.(*ProgramMetrics)
 	require.True(t, ok)
@@ -307,7 +307,7 @@ func TestEvictIdle_RemovesIdle(t *testing.T) {
 
 	p.evictIdle(time.Second)
 
-	_, exists := p.programMetrics.Load("alpha")
+	_, exists := p.getCore().programMetrics.Load("alpha")
 	assert.False(t, exists)
 }
 
@@ -322,7 +322,7 @@ func TestEvictIdle_KeepsInFlight(t *testing.T) {
 
 	p.evictIdle(time.Second)
 
-	_, exists := p.programMetrics.Load("alpha")
+	_, exists := p.getCore().programMetrics.Load("alpha")
 	assert.True(t, exists)
 }
 
@@ -334,7 +334,7 @@ func TestEvictIdle_KeepsRecent(t *testing.T) {
 
 	p.evictIdle(time.Hour)
 
-	_, exists := p.programMetrics.Load("alpha")
+	_, exists := p.getCore().programMetrics.Load("alpha")
 	assert.True(t, exists)
 }
 
@@ -348,7 +348,7 @@ func TestEvictIdle_EvictsNeverCompletedAfterTTL(t *testing.T) {
 
 	p.evictIdle(time.Second)
 
-	_, exists := p.programMetrics.Load("alpha")
+	_, exists := p.getCore().programMetrics.Load("alpha")
 	assert.False(t, exists)
 }
 

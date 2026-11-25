@@ -418,8 +418,10 @@ func TestInFlightLoadProducer_DumpState(t *testing.T) {
 	t.Parallel()
 
 	producer := &InFlightLoadProducer{
-		requestTracker: newConcurrencyTracker(),
-		tokenTracker:   newConcurrencyTracker(),
+		inflightCore: &inflightCore{
+			requestTracker: newConcurrencyTracker(),
+			tokenTracker:   newConcurrencyTracker(),
+		},
 	}
 	podA := fullEndpointName("pod-a")
 	podB := fullEndpointName("pod-b")
@@ -447,8 +449,10 @@ func TestInFlightLoadProducer_DumpStateCapsEndpoints(t *testing.T) {
 	t.Parallel()
 
 	producer := &InFlightLoadProducer{
-		requestTracker: newConcurrencyTracker(),
-		tokenTracker:   newConcurrencyTracker(),
+		inflightCore: &inflightCore{
+			requestTracker: newConcurrencyTracker(),
+			tokenTracker:   newConcurrencyTracker(),
+		},
 	}
 	for i := range maxDebugDumpEndpoints + 5 {
 		endpointID := fullEndpointName(fmt.Sprintf("pod-%03d", i))

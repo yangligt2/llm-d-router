@@ -122,7 +122,7 @@ func TestLAS_Pick_DoesNotCreateStateForEmptyEntries(t *testing.T) {
 	}
 	s.Pick(0, queues)
 
-	_, exists := s.state.Load("ghost")
+	_, exists := s.lasStore().state.Load("ghost")
 	assert.False(t, exists, "an empty entry must not allocate strategy state")
 }
 

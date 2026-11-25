@@ -49,12 +49,21 @@ type QueueInfo struct {
 }
 
 func newStrategy(cfg Config) (Strategy, error) {
+	return newStrategyWithStore(cfg, nil)
+}
+
+func newStrategyWithStore(cfg Config, sharedLAS *lasStore) (Strategy, error) {
 	switch cfg.Strategy {
 	case "", "las":
+		store := sharedLAS
+		if store == nil {
+			store = &lasStore{}
+		}
 		return &LASStrategy{
 			weightService:   cfg.LASWeightService,
 			weightHeadWait:  cfg.LASWeightHeadWait,
 			halfLifeSeconds: cfg.LASHalfLifeSeconds,
+			store:           store,
 		}, nil
 	case turnPriorityStrategyName:
 		return &turnPriorityStrategy{

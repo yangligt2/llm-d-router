@@ -143,6 +143,21 @@ func (c *podCache) makeRoom(size int) bool {
 	return true
 }
 
+func (c *podCache) resize(capacity int) {
+	if capacity < 1 {
+		capacity = 1
+	}
+	c.capacity = capacity
+	for c.used > c.capacity && c.freeable.Front() != nil {
+		element := c.freeable.Front()
+		hash := element.Value.(string)
+		entry := c.entries[hash]
+		c.freeable.Remove(element)
+		delete(c.entries, hash)
+		c.used -= entry.item.Size
+	}
+}
+
 func (c *podCache) contains(hash string) bool {
 	_, ok := c.entries[hash]
 	return ok

@@ -31,7 +31,7 @@ import (
 )
 
 // Interval is the cadence at which the datalayer calls Dispatch.
-func (p *Observer) Interval() time.Duration { return p.cfg.interval }
+func (p *Observer) Interval() time.Duration { return p.cfg.Load().interval }
 
 // AppendExtractor rejects extractors: this dispatcher publishes its own state
 // rather than sourcing data for others. The caller adds the plugin names.
@@ -58,7 +58,7 @@ func (p *Observer) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 // publish recomputes one endpoint's snapshot and swaps it in. The log is the
 // only view of the anchors in file-discovery mode, which serves no StateDumper.
 func (p *Observer) publish(ctx context.Context, id string, state *endpointState, now time.Time) {
-	snapshot := state.flush(now, p.cfg)
+	snapshot := state.flush(now, *p.cfg.Load())
 	state.published.Store(snapshot)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
@@ -117,11 +117,13 @@ func (s *endpointState) rollBucket(now time.Time, cfg resolvedConfig) {
 	if bucket := s.tracker.window(now, cfg.bucketDuration, 0); len(bucket) > 0 {
 		s.bucketP10s = append(s.bucketP10s, percentileOf(bucket, 0.10))
 		// Sorted here because the percentile needs it anyway, which also puts
-		// the slowest bucket at the end for dropMax.
+		// the slowest buckets at the end for trimming.
 		sort.Float64s(s.bucketP10s)
-		if len(s.bucketP10s) > cfg.bucketHistorySize {
-			s.bucketP10s = dropMax(s.bucketP10s)
-		}
+	}
+	if len(s.bucketP10s) > cfg.bucketHistorySize {
+		s.bucketP10s = s.bucketP10s[:cfg.bucketHistorySize]
+	}
+	if len(s.bucketP10s) > 0 {
 		s.floor = percentileFloat64(s.bucketP10s, 0.10)
 	}
 	s.bucketStart = now

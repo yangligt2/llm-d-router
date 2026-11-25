@@ -63,6 +63,9 @@ type pendingPrefill struct {
 	// ownStamp is set when the producer chose the stamp (the request id), so
 	// no other request's blocks carry it.
 	ownStamp bool
+	// releaseTokensOnPrefill records whether non-prefill profiles held only
+	// prompt tokens at dispatch time and therefore release them on prefill completion.
+	releaseTokensOnPrefill bool
 
 	mu      sync.Mutex
 	prompts [][]uint32
@@ -175,13 +178,13 @@ func (w *prefillWatch) lookup(endpoint, stamp string) []*pendingPrefill {
 	return out
 }
 
-// remove drops the request's watch and reports whether one was pending.
-func (w *prefillWatch) remove(requestID string) bool {
+// remove drops the request's watch and reports the removed entry when pending.
+func (w *prefillWatch) remove(requestID string) (*pendingPrefill, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	pending, ok := w.byRequest[requestID]
 	if !ok {
-		return false
+		return nil, false
 	}
 	delete(w.byRequest, requestID)
 	for _, endpoint := range pending.endpoints {
@@ -196,7 +199,7 @@ func (w *prefillWatch) remove(requestID string) bool {
 		}
 	}
 	w.pending.Set(float64(len(w.byRequest)))
-	return true
+	return pending, true
 }
 
 // reset stops matching events from an endpoint whose stream lost continuity.
@@ -267,11 +270,12 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 		return
 	}
 	pending := &pendingPrefill{
-		requestID: request.RequestID,
-		result:    result,
-		stamp:     stamp,
-		ownStamp:  ownStamp,
-		done:      make([]bool, len(tokenized.Prompts)),
+		requestID:              request.RequestID,
+		result:                 result,
+		stamp:                  stamp,
+		ownStamp:               ownStamp,
+		releaseTokensOnPrefill: !p.addEstimatedOutputTokens,
+		done:                   make([]bool, len(tokenized.Prompts)),
 	}
 	for _, prompt := range tokenized.Prompts {
 		pending.prompts = append(pending.prompts, prompt.TokenIDs)
@@ -311,7 +315,7 @@ func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevent
 		}
 		for _, pending := range p.watch.lookup(source.Endpoint, *stored.SessionID) {
 			if pending.markStored(stored.Tokens, stored.BlockSize) {
-				p.onPrefillComplete(ctx, pending.requestID, pending.result, signalKVEvent)
+				p.onPrefillComplete(ctx, pending.requestID, pending.result, signalKVEvent, pending.releaseTokensOnPrefill)
 			}
 		}
 	}
@@ -332,11 +336,14 @@ func (p *InFlightLoadProducer) Reset(ctx context.Context, source kvevents.EventS
 // profiles' tokens as well. It runs once per request; a later signal for the
 // same request finds nothing pending and changes nothing.
 func (p *InFlightLoadProducer) onPrefillComplete(ctx context.Context, requestID string,
-	result *fwksched.SchedulingResult, signal string,
+	result *fwksched.SchedulingResult, signal string, releaseTokensOnPrefill bool,
 ) {
-	if p.prefillFromKVEvents && p.watch.remove(requestID) {
-		prefillCompletions.WithLabelValues(p.typedName.Name, signal).Inc()
-		log.FromContext(ctx).V(logutil.DEBUG).Info("Prefill complete", "requestID", requestID, "signal", signal)
+	if p.prefillFromKVEvents {
+		if pending, ok := p.watch.remove(requestID); ok {
+			releaseTokensOnPrefill = pending.releaseTokensOnPrefill
+			prefillCompletions.WithLabelValues(p.typedName.Name, signal).Inc()
+			log.FromContext(ctx).V(logutil.DEBUG).Info("Prefill complete", "requestID", requestID, "signal", signal)
+		}
 	}
 	for profileName, profileResult := range result.ProfileResults {
 		if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
@@ -349,7 +356,7 @@ func (p *InFlightLoadProducer) onPrefillComplete(ctx context.Context, requestID 
 		switch {
 		case profileName == profilePrefill:
 			p.release(endpoint, requestID, profileName)
-		case !p.addEstimatedOutputTokens:
+		case releaseTokensOnPrefill:
 			p.releaseTokensEarly(endpoint, requestID, profileName)
 		}
 	}

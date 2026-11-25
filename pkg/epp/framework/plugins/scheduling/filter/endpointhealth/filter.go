@@ -50,10 +50,10 @@ const (
 	defaultEjectionDuration         = 30 * time.Second
 	defaultMaxEjectionDuration      = 5 * time.Minute
 	defaultMaxEjectionPercent       = 100
-
-	// pruneInterval is how often the state of endpoints that left the pool is dropped.
-	pruneInterval = time.Minute
 )
+
+// pruneInterval is how often the state of endpoints that left the pool is dropped.
+var pruneInterval = time.Minute
 
 // defaultResponseFailureCodes are the statuses a proxy in front of the model
 // server returns when it cannot reach it. 500 and 504 are excluded: a model
@@ -195,14 +195,23 @@ func (p *parameters) toConfig() (config, error) {
 var _ fwksched.Filter = &EndpointHealthFilter{}
 var _ fwkrh.ResponseHeaderProcessor = &EndpointHealthFilter{}
 var _ fwkplugin.ConsumerPlugin = &EndpointHealthFilter{}
+var _ fwkplugin.Reloadable = &EndpointHealthFilter{}
 
-// Factory defines the factory function for EndpointHealthFilter.
-func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+func decodeParameters(rawParameters *json.Decoder) (parameters, error) {
 	params := parameters{}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
-			return nil, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", EndpointHealthFilterType, err)
+			return parameters{}, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", EndpointHealthFilterType, err)
 		}
+	}
+	return params, nil
+}
+
+// Factory defines the factory function for EndpointHealthFilter.
+func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	params, err := decodeParameters(rawParameters)
+	if err != nil {
+		return nil, err
 	}
 	filter, err := NewEndpointHealthFilter(name, params)
 	if err != nil {
@@ -212,7 +221,9 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		if err := registerMetrics(handle.Metrics()); err != nil {
 			return nil, err
 		}
-		go filter.pruneLoop(handle.Context(), handle)
+		if ctx := handle.Context(); ctx != nil {
+			go filter.pruneLoop(ctx, handle)
+		}
 	}
 	return filter, nil
 }
@@ -230,10 +241,43 @@ func NewEndpointHealthFilter(name string, params parameters) (*EndpointHealthFil
 	}
 	return &EndpointHealthFilter{
 		typedName:     fwkplugin.TypedName{Type: EndpointHealthFilterType, Name: name},
+		cfg:           cfg,
 		pollStatusKey: fwkdl.PollStatusDataKey(cfg.pollSource),
-		tracker:       newTracker(cfg, name),
+		tracker:       newTracker(name),
 		now:           time.Now,
 	}, nil
+}
+
+// Reload validates updated parameters and returns a new EndpointHealthFilter
+// sharing the live endpoint health tracker.
+func (f *EndpointHealthFilter) Reload(rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	params, err := decodeParameters(rawParameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	params.applyDefaults()
+	cfg, err := params.toConfig()
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid parameters of the '%s' filter - %w", EndpointHealthFilterType, err)
+	}
+	if handle != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, nil, err
+		}
+	}
+	next := &EndpointHealthFilter{
+		typedName:     f.typedName,
+		cfg:           cfg,
+		pollStatusKey: fwkdl.PollStatusDataKey(cfg.pollSource),
+		tracker:       f.tracker,
+		now:           f.now,
+	}
+	var commitFn fwkplugin.CommitFunc
+	if cfg.responseFailureThreshold == 0 {
+		tr := f.tracker
+		commitFn = tr.clearResponseEjections
+	}
+	return next, commitFn, nil
 }
 
 // EndpointHealthFilter drops endpoints that are failing. An endpoint is marked
@@ -242,6 +286,7 @@ func NewEndpointHealthFilter(name string, params parameters) (*EndpointHealthFil
 // filter keeps all of them.
 type EndpointHealthFilter struct {
 	typedName     fwkplugin.TypedName
+	cfg           config
 	pollStatusKey fwkplugin.DataKey
 	tracker       *tracker
 	now           func() time.Time
@@ -255,7 +300,7 @@ func (f *EndpointHealthFilter) TypedName() fwkplugin.TypedName {
 // Consumes declares the poll status of the configured source when poll health
 // is enabled, so a pollSource that names no configured source fails at startup.
 func (f *EndpointHealthFilter) Consumes() fwkplugin.DataDependencies {
-	if f.tracker.cfg.pollFailureThreshold == 0 {
+	if f.cfg.pollFailureThreshold == 0 {
 		return fwkplugin.DataDependencies{}
 	}
 	return fwkplugin.DataDependencies{
@@ -269,7 +314,7 @@ func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.Inference
 	endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	logger := log.FromContext(ctx)
 	now := f.now()
-	pollHealth := f.tracker.cfg.pollFailureThreshold > 0
+	pollHealth := f.cfg.pollFailureThreshold > 0
 	healthy := make([]fwksched.Endpoint, 0, len(endpoints))
 	for _, endpoint := range endpoints {
 		var status *fwkdl.PollStatus
@@ -277,7 +322,7 @@ func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.Inference
 			status, _ = fwkdl.ReadAttribute[*fwkdl.PollStatus](endpoint, f.pollStatusKey)
 		}
 		md := endpoint.GetMetadata()
-		if !f.tracker.evaluate(logger, md.ID, hostPort(md), status, now) {
+		if !f.tracker.evaluate(logger, &f.cfg, md.ID, hostPort(md), status, now) {
 			healthy = append(healthy, endpoint)
 		}
 	}
@@ -297,7 +342,7 @@ func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.Inference
 // and to no endpoint when the stage is not marked.
 func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
-	if f.tracker.cfg.responseFailureThreshold == 0 || response == nil || targetEndpoint == nil {
+	if f.cfg.responseFailureThreshold == 0 || response == nil || targetEndpoint == nil {
 		return
 	}
 	address := hostPort(targetEndpoint)
@@ -310,7 +355,7 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 	if !ok {
 		return
 	}
-	_, failed := f.tracker.cfg.responseFailureCodes[code]
+	_, failed := f.cfg.responseFailureCodes[code]
 	prefill := prefillTarget(request)
 
 	stage := response.Headers[routing.FailedStageHeader]
@@ -332,7 +377,7 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 		// As StageNone, and the prefill stage completed, which resets the
 		// prefill endpoint's failure run whatever the decode stage returned.
 		if prefill != nil {
-			f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, hostPort(prefill), false, f.now())
+			f.tracker.observeResponse(log.FromContext(ctx), &f.cfg, prefill.ID, hostPort(prefill), false, f.now())
 		}
 	case routing.StagePrefill:
 		if prefill == nil || !failed {
@@ -340,7 +385,7 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 			// responseFailureCodes, which is neither a failure nor a reset.
 			return
 		}
-		f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, hostPort(prefill), failed, f.now())
+		f.tracker.observeResponse(log.FromContext(ctx), &f.cfg, prefill.ID, hostPort(prefill), failed, f.now())
 		return
 	case "":
 		if failed && prefill != nil {
@@ -353,7 +398,7 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 		// says nothing about any of them.
 		return
 	}
-	f.tracker.observeResponse(log.FromContext(ctx), targetEndpoint.ID, address, failed, f.now())
+	f.tracker.observeResponse(log.FromContext(ctx), &f.cfg, targetEndpoint.ID, address, failed, f.now())
 }
 
 // prefillTarget returns the endpoint the EPP picked to prefill request, or nil

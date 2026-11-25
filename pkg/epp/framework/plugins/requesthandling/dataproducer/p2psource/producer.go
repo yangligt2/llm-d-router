@@ -30,6 +30,8 @@ import (
 	"math"
 	"net"
 	"strconv"
+	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -198,6 +200,8 @@ func (c *CostModelConfig) evaluate(delta, sourceWaiting, computingWaiting, compu
 var (
 	_ fwkrh.DataProducer          = &Producer{}
 	_ fwkrh.PreRequest            = &Producer{}
+	_ plugin.Reloadable           = &Producer{}
+	_ plugin.Reloadable           = &ttftRecorder{}
 	_ fwkrh.ResponseBodyProcessor = &ttftRecorder{}
 )
 
@@ -221,6 +225,25 @@ func (d *decisionState) Clone() plugin.StateData {
 	return &cp
 }
 
+type p2pSourceCore struct {
+	ctx      context.Context
+	ps       atomic.Pointer[plugin.PluginState]
+	initOnce sync.Once
+}
+
+func (c *p2pSourceCore) initPluginState() {
+	if c == nil {
+		return
+	}
+	c.initOnce.Do(func() {
+		ctx := c.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		c.ps.Store(plugin.NewPluginState(ctx))
+	})
+}
+
 // ttftRecorder is the producer with ttftByDecision set. Only it implements
 // ResponseBodyProcessor, so a producer without the option adds no
 // response-body hook.
@@ -239,8 +262,12 @@ func (r *ttftRecorder) ResponseBody(_ context.Context, request *scheduling.Infer
 	if request == nil || response == nil || !response.EndOfStream || request.RequestID == "" {
 		return
 	}
-	decision, err := plugin.ReadPluginStateKey[*decisionState](r.pluginState, request.RequestID, decisionStateKey)
-	r.pluginState.Delete(request.RequestID)
+	ps := r.pluginState()
+	if ps == nil {
+		return
+	}
+	decision, err := plugin.ReadPluginStateKey[*decisionState](ps, request.RequestID, decisionStateKey)
+	ps.Delete(request.RequestID)
 	if err != nil || !response.Streaming || response.TerminationCause != fwkrh.TerminationCauseNatural ||
 		response.FirstTokenTimestamp.IsZero() || !response.FirstTokenTimestamp.After(response.ReceivedTimestamp) {
 		return
@@ -265,46 +292,94 @@ type Producer struct {
 	p2pConnectorPort            int
 	attrKeyValue                plugin.DataKey
 	costModel                   *CostModelConfig
-	// pluginState carries each request's decision to ResponseBody. Nil
-	// unless ttftByDecision is set.
-	pluginState *plugin.PluginState
+	ttftByDecision              bool
+	core                        *p2pSourceCore
+}
+
+func (p *Producer) pluginState() *plugin.PluginState {
+	if p.core == nil {
+		return nil
+	}
+	return p.core.ps.Load()
+}
+
+func decodeAndValidateConfig(rawParameters *json.Decoder) (Config, error) {
+	cfg := Config{MinCachedTokenDelta: defaultMinCachedTokenDelta, P2PConnectorPort: defaultP2PConnectorPort}
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&cfg); err != nil {
+			return Config{}, fmt.Errorf("failed to parse %s plugin config: %w", PluginType, err)
+		}
+	}
+	if cfg.MinCachedTokenDelta < 1 {
+		return Config{}, fmt.Errorf("%s: minCachedTokenDelta must be >= 1, got %d", PluginType, cfg.MinCachedTokenDelta)
+	}
+	if !routing.IsTCPPort(cfg.P2PConnectorPort) {
+		return Config{}, fmt.Errorf("%s: p2pConnectorPort must be between 1 and 65535, got %d", PluginType, cfg.P2PConnectorPort)
+	}
+	if cfg.CostModel != nil {
+		if err := cfg.CostModel.validate(); err != nil {
+			return Config{}, fmt.Errorf("%s: %w", PluginType, err)
+		}
+	}
+	return cfg, nil
 }
 
 // PluginFactory parses the raw plugin configuration and returns a configured
 // Producer, wrapped to record TTFT by decision when ttftByDecision is set.
 func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
-	cfg := Config{MinCachedTokenDelta: defaultMinCachedTokenDelta, P2PConnectorPort: defaultP2PConnectorPort}
-	if rawParameters != nil {
-		if err := rawParameters.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("failed to parse %s plugin config: %w", PluginType, err)
-		}
-	}
-	if cfg.MinCachedTokenDelta < 1 {
-		return nil, fmt.Errorf("%s: minCachedTokenDelta must be >= 1, got %d", PluginType, cfg.MinCachedTokenDelta)
-	}
-	if !routing.IsTCPPort(cfg.P2PConnectorPort) {
-		return nil, fmt.Errorf("%s: p2pConnectorPort must be between 1 and 65535, got %d", PluginType, cfg.P2PConnectorPort)
-	}
-	if cfg.CostModel != nil {
-		if err := cfg.CostModel.validate(); err != nil {
-			return nil, fmt.Errorf("%s: %w", PluginType, err)
-		}
+	cfg, err := decodeAndValidateConfig(rawParameters)
+	if err != nil {
+		return nil, err
 	}
 	if handle != nil {
 		if err := registerMetrics(handle.Metrics()); err != nil {
 			return nil, err
 		}
 	}
-	p := New(name, cfg)
-	if !cfg.TTFTByDecision {
-		return p, nil
-	}
 	ctx := context.Background()
 	if handle != nil && handle.Context() != nil {
 		ctx = handle.Context()
 	}
-	p.pluginState = plugin.NewPluginState(ctx)
+	p := New(name, cfg)
+	p.core = &p2pSourceCore{ctx: ctx}
+	if !cfg.TTFTByDecision {
+		return p, nil
+	}
+	p.ttftByDecision = true
+	p.core.initPluginState()
 	return &ttftRecorder{Producer: p}, nil
+}
+
+// Reload validates updated configuration and constructs a replacement instance
+// sharing the cross-generation PluginState core so draining TTFT streams retain
+// their recorded decisions.
+func (p *Producer) Reload(rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	cfg, err := decodeAndValidateConfig(rawParameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	if handle != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, nil, err
+		}
+	}
+	core := p.core
+	if core == nil {
+		ctx := context.Background()
+		if handle != nil && handle.Context() != nil {
+			ctx = handle.Context()
+		}
+		core = &p2pSourceCore{ctx: ctx}
+	}
+	p2 := New(p.typedName.Name, cfg)
+	p2.core = core
+	if !cfg.TTFTByDecision {
+		return p2, nil, nil
+	}
+	p2.ttftByDecision = true
+	return &ttftRecorder{Producer: p2}, func() {
+		core.initPluginState()
+	}, nil
 }
 
 // New constructs a p2p-source-producer bound to the configured
@@ -338,6 +413,7 @@ func New(name string, cfg Config) *Producer {
 		p2pConnectorPort:            p2pConnectorPort,
 		attrKeyValue:                plugin.NewDataKey("best-match", PluginType).WithNonEmptyProducerName(name),
 		costModel:                   costModel,
+		core:                        &p2pSourceCore{ctx: context.Background()},
 	}
 }
 
@@ -583,13 +659,15 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	defer func() {
 		recordDecision(p.typedName.Name, role, outcome)
 		request.PutAttribute(p.decisionDataKey, attrprefix.P2PSourceDecision{Outcome: outcome, EndpointRole: role})
-		if p.pluginState != nil && request.RequestID != "" {
-			p.pluginState.Write(request.RequestID, decisionStateKey,
-				&decisionState{role: role, outcome: outcome, costMargin: costMargin})
-			// ctx is the ext_proc stream context: binding it keeps the janitor
-			// from reaping the decision of a stream that outlasts the
-			// staleness threshold before its end-of-stream call.
-			p.pluginState.BindLiveness(ctx, request.RequestID)
+		if p.ttftByDecision && request.RequestID != "" {
+			if ps := p.pluginState(); ps != nil {
+				ps.Write(request.RequestID, decisionStateKey,
+					&decisionState{role: role, outcome: outcome, costMargin: costMargin})
+				// ctx is the ext_proc stream context: binding it keeps the janitor
+				// from reaping the decision of a stream that outlasts the
+				// staleness threshold before its end-of-stream call.
+				ps.BindLiveness(ctx, request.RequestID)
+			}
 		}
 		if logDecision {
 			dlog.Info("p2p decision", append(kv, "outcome", outcome)...)

@@ -779,3 +779,103 @@ dataLayer:
 		t.Fatal("runWithFileDiscovery did not terminate after context cancellation")
 	}
 }
+
+func TestConfigManagerReload_StatefulPluginsShareLifecycleCore(t *testing.T) {
+	gen1YAML := `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - type: approx-prefix-cache-producer
+    parameters:
+      autoTune: false
+      blockSizeTokens: 64
+      maxPrefixTokensToMatch: 4096
+      lruCapacityPerServer: 1000
+  - type: inflight-load-producer
+    parameters:
+      addEstimatedOutputTokens: false
+      maxEstimatedOutputTokens: 256
+  - type: prefix-cache-scorer
+  - type: no-hit-lru-scorer
+    parameters:
+      lruSize: 512
+  - type: concurrency-detector
+    parameters:
+      maxConcurrency: 50
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: prefix-cache-scorer
+        weight: 2
+      - pluginRef: no-hit-lru-scorer
+        weight: 1
+flowControl:
+  saturationDetector:
+    pluginRef: concurrency-detector
+`
+	opts := runserver.NewOptions()
+	opts.PoolName = "stateful-reload-pool"
+	opts.ConfigText = gen1YAML
+	opts.WatchConfigFile = true
+	opts.AllowExperimentalPlugins = true
+
+	r, _ := bootReloadTestRunner(t, opts)
+	snap1 := r.runtimeState.Current()
+	require.NotNil(t, snap1)
+	approxCore1 := snap1.ManagedPlugins["approx-prefix-cache-producer"].Core
+	inflightCore1 := snap1.ManagedPlugins["inflight-load-producer"].Core
+	noHitCore1 := snap1.ManagedPlugins["no-hit-lru-scorer"].Core
+	concCore1 := snap1.ManagedPlugins["concurrency-detector"].Core
+
+	// Reload updating hot parameters on all four stateful plugins must retain their lifecycle cores.
+	gen2YAML := []byte(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - type: approx-prefix-cache-producer
+    parameters:
+      autoTune: false
+      blockSizeTokens: 64
+      maxPrefixTokensToMatch: 8192
+      lruCapacityPerServer: 2000
+  - type: inflight-load-producer
+    parameters:
+      addEstimatedOutputTokens: true
+      maxEstimatedOutputTokens: 512
+  - type: prefix-cache-scorer
+  - type: no-hit-lru-scorer
+    parameters:
+      lruSize: 1024
+  - type: concurrency-detector
+    parameters:
+      maxConcurrency: 80
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: prefix-cache-scorer
+        weight: 3
+      - pluginRef: no-hit-lru-scorer
+        weight: 1
+flowControl:
+  saturationDetector:
+    pluginRef: concurrency-detector
+`)
+	require.NoError(t, r.configMgr.Reload(t.Context(), gen2YAML))
+
+	snap2 := r.runtimeState.Current()
+	require.NotNil(t, snap2)
+	assert.Equal(t, uint64(2), snap2.Generation)
+	assert.Same(t, approxCore1, snap2.ManagedPlugins["approx-prefix-cache-producer"].Core)
+	assert.Same(t, inflightCore1, snap2.ManagedPlugins["inflight-load-producer"].Core)
+	assert.Same(t, noHitCore1, snap2.ManagedPlugins["no-hit-lru-scorer"].Core)
+	assert.Same(t, concCore1, snap2.ManagedPlugins["concurrency-detector"].Core)
+
+	debugSnap := r.runtimeState.ConfigDebugSnapshot()
+	foundApprox := false
+	for _, ps := range debugSnap.Plugins {
+		if ps.Name == "approx-prefix-cache-producer" {
+			foundApprox = true
+			assert.Equal(t, "reloaded", ps.Origin)
+			assert.Equal(t, uint64(1), ps.SinceGeneration)
+		}
+	}
+	assert.True(t, foundApprox)
+}

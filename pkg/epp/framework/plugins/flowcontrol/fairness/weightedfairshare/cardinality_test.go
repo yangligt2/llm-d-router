@@ -37,8 +37,8 @@ func TestFlowGauges_RespectFairnessIDLabelLimit(t *testing.T) {
 		complete(p, fmt.Sprintf("tenant-%d", i), 0, 100, 0)
 	}
 
-	assert.Equal(t, 2, testutil.CollectAndCount(p.vserviceGauge))
-	assert.Equal(t, 2, testutil.CollectAndCount(p.weightGauge))
+	assert.Equal(t, 2, testutil.CollectAndCount(p.core.vserviceGauge))
+	assert.Equal(t, 2, testutil.CollectAndCount(p.core.weightGauge))
 	// Accounting still covers every flow; only the series are capped.
 	assert.Equal(t, 100.0, virtualService(p, "tenant-4"))
 }

@@ -19,6 +19,7 @@ package programaware
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -92,6 +93,10 @@ var attainedServiceTokens = prometheus.NewGaugeVec(
 	[]string{"program_id"},
 )
 
+type lasStore struct {
+	state sync.Map // key: program ID (string), value: *lasState
+}
+
 var _ Strategy = &LASStrategy{}
 
 type LASStrategy struct {
@@ -99,21 +104,37 @@ type LASStrategy struct {
 	weightHeadWait  float64
 	halfLifeSeconds float64
 
-	state sync.Map // key: program ID (string), value: *lasState
+	store     *lasStore
+	lazyStore atomic.Pointer[lasStore]
+}
+
+func (s *LASStrategy) lasStore() *lasStore {
+	if s.store != nil {
+		return s.store
+	}
+	if st := s.lazyStore.Load(); st != nil {
+		return st
+	}
+	fresh := &lasStore{}
+	if s.lazyStore.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return s.lazyStore.Load()
 }
 
 func (s *LASStrategy) getOrCreateState(id string) *lasState {
-	if a, ok := s.state.Load(id); ok {
+	store := s.lasStore()
+	if a, ok := store.state.Load(id); ok {
 		if st, ok := a.(*lasState); ok {
 			return st
 		}
 	}
 	fresh := &lasState{}
-	actual, _ := s.state.LoadOrStore(id, fresh)
+	actual, _ := store.state.LoadOrStore(id, fresh)
 	if st, ok := actual.(*lasState); ok {
 		return st
 	}
-	s.state.Store(id, fresh)
+	store.state.Store(id, fresh)
 	return fresh
 }
 
@@ -203,7 +224,7 @@ func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.Inference
 }
 
 func (s *LASStrategy) EvictProgram(id string) {
-	s.state.Delete(id)
+	s.lasStore().state.Delete(id)
 	attainedServiceTokens.DeleteLabelValues(id)
 }
 

@@ -21,6 +21,7 @@ import (
 	"context"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -35,7 +36,7 @@ import (
 type indexer struct {
 	mu             sync.RWMutex // guards pods; each podCache guards its own LRU
 	pods           map[ServerID]*podCache
-	defaultLRUSize int
+	defaultLRUSize atomic.Int64
 	pluginName     string
 	pluginType     string
 	logger         logr.Logger
@@ -59,12 +60,12 @@ type podCache struct {
 // newIndexer initializes an indexer with size limits and starts cache size reporting.
 func newIndexer(ctx context.Context, defaultLRUSize int, pluginName, pluginType string) indexerInterface {
 	i := &indexer{
-		pods:           make(map[ServerID]*podCache),
-		defaultLRUSize: defaultLRUSize,
-		pluginName:     pluginName,
-		pluginType:     pluginType,
-		logger:         log.FromContext(ctx).WithValues("plugin", pluginName),
+		pods:       make(map[ServerID]*podCache),
+		pluginName: pluginName,
+		pluginType: pluginType,
+		logger:     log.FromContext(ctx).WithValues("plugin", pluginName),
 	}
+	i.defaultLRUSize.Store(int64(defaultLRUSize))
 
 	go i.reportLRUSize(ctx, time.Second)
 	return i
@@ -72,9 +73,31 @@ func newIndexer(ctx context.Context, defaultLRUSize int, pluginName, pluginType 
 
 func (i *indexer) lruSizeFor(pod server) int {
 	if pod.NumOfGPUBlocks <= 0 {
-		return i.defaultLRUSize
+		return int(i.defaultLRUSize.Load())
 	}
 	return pod.NumOfGPUBlocks
+}
+
+func (i *indexer) setDefaultLRUSize(defaultLRUSize int) {
+	i.defaultLRUSize.Store(int64(defaultLRUSize))
+	target := defaultLRUSize
+	if target <= 0 {
+		target = defaultLRUCapacityPerServer
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	for podID, pc := range i.pods {
+		pc.mu.Lock()
+		if !pc.capacityFromMetrics {
+			oldSize := pc.lru.Cap()
+			if target != oldSize {
+				pc.lru.Resize(target)
+				i.logger.V(logutil.DEFAULT).Info("Resized prefix index for pod",
+					"pod", podID, "fromBlocks", oldSize, "toBlocks", target, "capacityFromMetrics", false)
+			}
+		}
+		pc.mu.Unlock()
+	}
 }
 
 func (i *indexer) podCacheFor(pod server) *podCache {
@@ -280,7 +303,7 @@ func (i *indexer) reportOnce(ctx context.Context) {
 		"avg entries per pod", avg,
 		"pod with max cache", maxPodName,
 		"max pod size", maxPodEntries,
-		"global max LRU cache capacity per pod", i.defaultLRUSize,
+		"global max LRU cache capacity per pod", i.defaultLRUSize.Load(),
 	)
 }
 

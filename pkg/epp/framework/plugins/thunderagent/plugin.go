@@ -57,6 +57,7 @@ var (
 	_ fwkrh.PreRequest            = &ThunderAgent{}
 	_ fwkrh.ResponseBodyProcessor = &ThunderAgent{}
 	_ fwkplugin.ConsumerPlugin    = &ThunderAgent{}
+	_ fwkplugin.Reloadable        = &ThunderAgent{}
 	_ fwkplugin.StateDumper       = &ThunderAgent{}
 	_ fwkdl.Registrant            = &ThunderAgent{}
 	_ fwkdl.EndpointExtractor     = &ThunderAgent{}
@@ -78,17 +79,25 @@ type ThunderAgent struct {
 	metrics *thunderMetrics
 }
 
-// Factory builds a ThunderAgent from raw plugin parameters, registers its
-// metrics and starts the idle session sweep for the plugin's lifetime.
-func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+func parseConfig(rawParameters *json.Decoder) (Config, error) {
 	cfg := defaultConfig()
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("failed to parse the parameters of the '%s' plugin: %w", ThunderAgentPluginType, err)
+			return Config{}, fmt.Errorf("failed to parse the parameters of the '%s' plugin: %w", ThunderAgentPluginType, err)
 		}
 	}
 	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("invalid parameters of the '%s' plugin: %w", ThunderAgentPluginType, err)
+		return Config{}, fmt.Errorf("invalid parameters of the '%s' plugin: %w", ThunderAgentPluginType, err)
+	}
+	return cfg, nil
+}
+
+// Factory builds a ThunderAgent from raw plugin parameters, registers its
+// metrics and starts the idle session sweep for the plugin's lifetime.
+func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	cfg, err := parseConfig(rawParameters)
+	if err != nil {
+		return nil, err
 	}
 
 	a := newThunderAgent(name, cfg)
@@ -98,9 +107,36 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 				return nil, fmt.Errorf("failed to register metrics of the '%s' plugin: %w", ThunderAgentPluginType, err)
 			}
 		}
-		go a.runSweep(handle.Context(), sweepInterval)
+		if ctx := handle.Context(); ctx != nil {
+			go a.runSweep(ctx, sweepInterval)
+		}
 	}
 	return a, nil
+}
+
+// Reload validates updated parameters and returns a new ThunderAgent sharing
+// the session ledger and Prometheus collectors.
+func (a *ThunderAgent) Reload(rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	cfg, err := parseConfig(rawParameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	next := &ThunderAgent{
+		typedName:              a.typedName,
+		fallbackCapacityTokens: float64(cfg.FallbackCapacityTokens),
+		usableCapacityRatio:    cfg.UsableCapacityRatio,
+		forceAdmitTimeout:      cfg.ForceAdmitTimeout.Duration,
+		mgr:                    a.mgr,
+		metrics:                a.metrics,
+	}
+	mgr := a.mgr
+	commit := func() {
+		mgr.mu.Lock()
+		mgr.ttl = sessionTTL(cfg.ForceAdmitTimeout.Duration)
+		mgr.idleGracePeriod = cfg.IdleGracePeriod.Duration
+		mgr.mu.Unlock()
+	}
+	return next, commit, nil
 }
 
 // runSweep runs the idle session sweep every interval until ctx is cancelled.

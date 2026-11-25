@@ -82,26 +82,67 @@ func (p *parameters) validate() error {
 var _ scheduling.Scorer = &SessionAffinity{}
 var _ fwkrh.ResponseHeaderProcessor = &SessionAffinity{}
 var _ fwkrh.PreRequest = &SessionAffinity{}
+var _ plugin.ConsumerPlugin = &SessionAffinity{}
+var _ plugin.Reloadable = &SessionAffinity{}
 
-func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+func parseParameters(rawParameters *json.Decoder, handle plugin.Handle) (parameters, error) {
 	params := defaultParameters()
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
-			return nil, fmt.Errorf("failed to parse the parameters of the '%s' scorer - %w", SessionAffinityType, err)
+			return parameters{}, fmt.Errorf("failed to parse the parameters of the '%s' scorer - %w", SessionAffinityType, err)
 		}
 	}
 	params.applyDefaults()
 	if err := params.validate(); err != nil {
-		return nil, fmt.Errorf("invalid parameters of the '%s' scorer - %w", SessionAffinityType, err)
+		return parameters{}, fmt.Errorf("invalid parameters of the '%s' scorer - %w", SessionAffinityType, err)
 	}
-	if err := plugin.ValidateProfileName(handle, params.ProfileName); err != nil {
-		return nil, fmt.Errorf("invalid profileName of the '%s' scorer - %w", SessionAffinityType, err)
+	if handle != nil {
+		if err := plugin.ValidateProfileName(handle, params.ProfileName); err != nil {
+			return parameters{}, fmt.Errorf("invalid profileName of the '%s' scorer - %w", SessionAffinityType, err)
+		}
+	}
+	return params, nil
+}
+
+func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+	params, err := parseParameters(rawParameters, handle)
+	if err != nil {
+		return nil, err
 	}
 
 	return &SessionAffinity{
 		typedName: plugin.TypedName{Type: SessionAffinityType, Name: name},
 		strategy:  newStrategy(params, handle),
 	}, nil
+}
+
+// Reload validates updated parameters and returns a new SessionAffinity scorer,
+// preserving live session_id bindings when strategy and profileName stay unchanged.
+func (s *SessionAffinity) Reload(rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	params, err := parseParameters(rawParameters, handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	nextStrategy, commitFn := s.reloadStrategy(params, handle)
+	return &SessionAffinity{
+		typedName: s.typedName,
+		strategy:  nextStrategy,
+	}, commitFn, nil
+}
+
+func (s *SessionAffinity) reloadStrategy(params parameters, handle plugin.Handle) (strategy, plugin.CommitFunc) {
+	if params.Strategy != StrategySessionID {
+		return newEncodedEndpointHeaderStrategy(params), nil
+	}
+	if prev, ok := s.strategy.(*sessionIDHeaderStrategy); ok {
+		nextHeader, commitFn := prev.Reload(params.SessionIDConfig, params.ProfileName, handle)
+		return &sessionIDHeaderStrategy{SessionIDHeader: nextHeader}, commitFn
+	}
+	nextHeader, commitFn := sessionutil.NewStagedSessionIDHeader(
+		params.SessionIDConfig, params.ProfileName,
+		plugin.StateKey(SessionAffinityType), handle,
+	)
+	return &sessionIDHeaderStrategy{SessionIDHeader: nextHeader}, commitFn
 }
 
 // NewSessionAffinity returns a scorer using the encoded_endpoint_header algorithm.

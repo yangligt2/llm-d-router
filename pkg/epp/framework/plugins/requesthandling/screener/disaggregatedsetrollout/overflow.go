@@ -31,6 +31,9 @@ func (c *Screener) resolveOverflowGuard() error {
 		return nil
 	}
 	name := c.config.RevisionGating.Overflow.GuardPluginName
+	if c.handle == nil {
+		return fmt.Errorf("revisionGating.overflow.guardPluginName: plugin %q not found", name)
+	}
 	plugin := c.handle.Plugin(name)
 	if plugin == nil {
 		return fmt.Errorf("revisionGating.overflow.guardPluginName: plugin %q not found", name)

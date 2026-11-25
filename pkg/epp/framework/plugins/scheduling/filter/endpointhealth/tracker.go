@@ -55,7 +55,6 @@ func (s *endpointState) excluded() bool {
 // seen. The filter and response hooks run concurrently for many requests, so
 // all state is guarded by mu.
 type tracker struct {
-	cfg        config
 	pluginName string
 
 	mu        sync.Mutex
@@ -64,9 +63,8 @@ type tracker struct {
 	excluded int
 }
 
-func newTracker(cfg config, pluginName string) *tracker {
+func newTracker(pluginName string) *tracker {
 	return &tracker{
-		cfg:        cfg,
 		pluginName: pluginName,
 		endpoints:  make(map[fwkdl.ID]*endpointState),
 	}
@@ -76,34 +74,34 @@ func newTracker(cfg config, pluginName string) *tracker {
 // the endpoint unhealthy: at least pollFailureThreshold failed polls spanning at
 // least pollFailureDuration. Requiring both keeps a single failed poll of a
 // source with a long interval, and a burst of fast failures, from marking it.
-func (t *tracker) pollUnhealthy(status *fwkdl.PollStatus, now time.Time) bool {
-	if t.cfg.pollFailureThreshold == 0 || status == nil {
+func pollUnhealthy(cfg *config, status *fwkdl.PollStatus, now time.Time) bool {
+	if cfg.pollFailureThreshold == 0 || status == nil {
 		return false
 	}
-	return status.ConsecutiveFailures >= t.cfg.pollFailureThreshold &&
-		now.Sub(status.FailingSince) >= t.cfg.pollFailureDuration
+	return status.ConsecutiveFailures >= cfg.pollFailureThreshold &&
+		now.Sub(status.FailingSince) >= cfg.pollFailureDuration
 }
 
 // evaluate updates the endpoint's state from its latest poll status and the
 // passage of time, and reports whether the endpoint is excluded.
-func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address string, status *fwkdl.PollStatus, now time.Time) bool {
+func (t *tracker) evaluate(logger logr.Logger, cfg *config, id fwkdl.ID, address string, status *fwkdl.PollStatus, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	st := t.state(id, address)
 	wasExcluded := st.excluded()
 
-	if unhealthy := t.pollUnhealthy(status, now); unhealthy != st.pollUnhealthy {
+	if unhealthy := pollUnhealthy(cfg, status, now); unhealthy != st.pollUnhealthy {
 		st.pollUnhealthy = unhealthy
 		if unhealthy {
 			ejections.WithLabelValues(t.pluginName, reasonPoll).Inc()
 			logger.Info("Endpoint metric polls keep failing, marking it unhealthy",
-				"endpoint", id, "source", t.cfg.pollSource,
+				"endpoint", id, "source", cfg.pollSource,
 				"consecutiveFailures", status.ConsecutiveFailures, "failingFor", now.Sub(status.FailingSince))
 		} else {
 			readmissions.WithLabelValues(t.pluginName, reasonPoll).Inc()
 			logger.Info("Endpoint metric polls recovered, clearing its poll unhealthy mark",
-				"endpoint", id, "source", t.cfg.pollSource, "excluded", st.ejected())
+				"endpoint", id, "source", cfg.pollSource, "excluded", st.ejected())
 		}
 	}
 
@@ -119,8 +117,8 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address string, stat
 }
 
 // observeResponse records the outcome of one response the endpoint returned.
-func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address string, failed bool, now time.Time) {
-	if t.cfg.responseFailureThreshold == 0 {
+func (t *tracker) observeResponse(logger logr.Logger, cfg *config, id fwkdl.ID, address string, failed bool, now time.Time) {
+	if cfg.responseFailureThreshold == 0 {
 		return
 	}
 	t.mu.Lock()
@@ -143,11 +141,11 @@ func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address strin
 		return
 	}
 	st.responseFailures++
-	if st.responseFailures < t.cfg.responseFailureThreshold {
+	if st.responseFailures < cfg.responseFailureThreshold {
 		return
 	}
 
-	if t.ejectionCapReached(now) {
+	if t.ejectionCapReached(cfg, now) {
 		// The failure run stays at the threshold, so the endpoint's next
 		// failure ejects it once another ejection ends.
 		logger.V(logutil.DEBUG).Info("Endpoint returned consecutive failed responses, but maxEjectionPercent of the pool is already ejected",
@@ -157,7 +155,7 @@ func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address strin
 
 	wasExcluded := st.excluded()
 	st.ejections++
-	duration := min(t.cfg.ejectionDuration*time.Duration(st.ejections), t.cfg.maxEjectionDuration)
+	duration := min(cfg.ejectionDuration*time.Duration(st.ejections), cfg.maxEjectionDuration)
 	st.ejectedUntil = now.Add(duration)
 	ejections.WithLabelValues(t.pluginName, reasonResponse).Inc()
 	logger.Info("Endpoint returned consecutive failed responses, ejecting it",
@@ -166,11 +164,29 @@ func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address strin
 	t.updateExcluded(wasExcluded, st.excluded())
 }
 
+// clearResponseEjections clears active response ejections and consecutive
+// failure counts when response health is disabled on reload.
+func (t *tracker) clearResponseEjections() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, st := range t.endpoints {
+		wasExcluded := st.excluded()
+		wasEjected := st.ejected()
+		st.responseFailures = 0
+		st.ejections = 0
+		st.ejectedUntil = time.Time{}
+		if wasEjected {
+			readmissions.WithLabelValues(t.pluginName, reasonResponse).Inc()
+		}
+		t.updateExcluded(wasExcluded, st.excluded())
+	}
+}
+
 // ejectionCapReached reports whether maxEjectionPercent of the tracked
 // endpoints are under a response ejection. It counts an ejection that ended but
 // that no evaluation has cleared yet as ended. Callers hold mu.
-func (t *tracker) ejectionCapReached(now time.Time) bool {
-	if t.cfg.maxEjectionPercent >= 100 {
+func (t *tracker) ejectionCapReached(cfg *config, now time.Time) bool {
+	if cfg.maxEjectionPercent >= 100 {
 		return false
 	}
 	ejected := 0
@@ -179,7 +195,7 @@ func (t *tracker) ejectionCapReached(now time.Time) bool {
 			ejected++
 		}
 	}
-	return ejected >= max(1, len(t.endpoints)*t.cfg.maxEjectionPercent/100)
+	return ejected >= max(1, len(t.endpoints)*cfg.maxEjectionPercent/100)
 }
 
 // prune drops the state of endpoints that are no longer in the pool.

@@ -513,7 +513,7 @@ func TestFactory(t *testing.T) {
 			}
 			require.NoError(t, err)
 			f := p.(*EndpointHealthFilter)
-			assert.Equal(t, tt.want, f.tracker.cfg)
+			assert.Equal(t, tt.want, f.cfg)
 			assert.Equal(t, EndpointHealthFilterType, f.TypedName().Type)
 			assert.Equal(t, "health", f.TypedName().Name)
 			assert.Equal(t, fwkdl.PollStatusDataKey(tt.want.pollSource), f.pollStatusKey)

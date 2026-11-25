@@ -42,8 +42,19 @@ func MultiClusterFactory(name string, rawParameters *json.Decoder, handle plugin
 	return &MultiClusterProducer{dataProducer: inner.(*dataProducer)}, nil
 }
 
+var _ plugin.Reloadable = (*MultiClusterProducer)(nil)
+
 // TypedName reports the multi-cluster type with this instance's name. The
 // published data key stays name-based, so the prefix scorer binds unchanged.
 func (p *MultiClusterProducer) TypedName() plugin.TypedName {
 	return plugin.TypedName{Type: MultiClusterPluginType, Name: p.dataProducer.TypedName().Name}
+}
+
+// Reload updates parameters in-place while preserving the multi-cluster plugin type.
+func (p *MultiClusterProducer) Reload(rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	reloaded, commitFn, err := p.dataProducer.Reload(rawParameters, handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &MultiClusterProducer{dataProducer: reloaded.(*dataProducer)}, commitFn, nil
 }

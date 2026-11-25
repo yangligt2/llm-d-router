@@ -19,9 +19,29 @@ package plugin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 )
+
+// ErrReloadFallbackToFactory reports that a parameter update changes a plugin's
+// state geometry or external resource bindings incompatibly, instructing the
+// configuration loader to instantiate a replacement via Factory on a new lifecycle.
+var ErrReloadFallbackToFactory = errors.New("plugin reload requires fresh factory instantiation")
+
+// CommitFunc applies deferred updates to shared cross-generation plugin state
+// once a staged configuration generation passes all validation and readiness checks.
+type CommitFunc func()
+
+// Reloadable is an optional interface implemented by stateful plugins that
+// preserve live caches, trackers, or listeners across online parameter updates.
+type Reloadable interface {
+	Plugin
+	// Reload decodes and validates rawParameters without mutating live state.
+	// Returning ErrReloadFallbackToFactory instructs the loader to construct a
+	// fresh instance via Factory on an isolated lifecycle.
+	Reload(rawParameters *json.Decoder, handle Handle) (Plugin, CommitFunc, error)
+}
 
 // Plugin defines the interface for a plugin.
 // This interface should be embedded in all plugins across the code.

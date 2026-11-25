@@ -204,11 +204,15 @@ type sessionManager struct {
 	idleGracePeriod time.Duration
 }
 
+func sessionTTL(forceAdmitTimeout time.Duration) time.Duration {
+	return 2 * max(forceAdmitTimeout, defaultForceAdmitTimeout)
+}
+
 func newSessionManager(cfg Config) *sessionManager {
 	return &sessionManager{
 		sessions:        make(map[string]*session),
 		endpoints:       make(map[string]*endpointState),
-		ttl:             2 * max(cfg.ForceAdmitTimeout.Duration, defaultForceAdmitTimeout),
+		ttl:             sessionTTL(cfg.ForceAdmitTimeout.Duration),
 		idleGracePeriod: cfg.IdleGracePeriod.Duration,
 	}
 }

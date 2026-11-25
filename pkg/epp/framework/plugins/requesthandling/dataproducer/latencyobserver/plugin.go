@@ -64,6 +64,7 @@ var (
 	_ fwkplugin.StateDumper    = &Observer{}
 	_ fwkplugin.ProducerPlugin = &Observer{}
 	_ fwkplugin.ConsumerPlugin = &Observer{}
+	_ fwkplugin.Reloadable     = &Observer{}
 	_ fwkdl.EndpointExtractor  = (*Observer)(nil)
 	_ fwkdl.Registrant         = &Observer{}
 	_ fwkdl.PollingDispatcher  = &Observer{}
@@ -175,21 +176,25 @@ func positiveDuration(field, raw string) (time.Duration, error) {
 	return d, nil
 }
 
-// Observer records per-endpoint TTFT observations. It is a process-lifetime
-// singleton serving every request, so all shared state is guarded.
-type Observer struct {
-	typedName   fwkplugin.TypedName
+type observerCore struct {
 	PluginState *fwkplugin.PluginState
-	cfg         resolvedConfig
-
-	percentilesDataKey  fwkplugin.DataKey // what this producer publishes
-	inFlightLoadDataKey fwkplugin.DataKey // the live in-flight signal it reads
+	cfg         atomic.Pointer[resolvedConfig]
 
 	// mu guards the map itself. Per-endpoint mutation takes that endpoint's own
 	// lock, so a slow update never blocks another endpoint. Lock order is always
 	// mu then endpointState.mu; nothing acquires them the other way round.
 	mu    sync.RWMutex
 	state map[string]*endpointState
+}
+
+// Observer records per-endpoint TTFT observations. It is a process-lifetime
+// singleton serving every request, so all shared state is guarded.
+type Observer struct {
+	typedName fwkplugin.TypedName
+	*observerCore
+
+	percentilesDataKey  fwkplugin.DataKey // what this producer publishes
+	inFlightLoadDataKey fwkplugin.DataKey // the live in-flight signal it reads
 }
 
 // endpointState is one endpoint's observation state.
@@ -243,13 +248,45 @@ func NewObserver(ctx context.Context, name string, cfg Config) (*Observer, error
 	if err != nil {
 		return nil, err
 	}
+	core := &observerCore{
+		PluginState: fwkplugin.NewPluginState(ctx),
+		state:       map[string]*endpointState{},
+	}
+	core.cfg.Store(&resolved)
 	return &Observer{
 		typedName:           fwkplugin.TypedName{Type: LatencyObserverProducerType, Name: name},
-		PluginState:         fwkplugin.NewPluginState(ctx),
-		cfg:                 resolved,
+		observerCore:        core,
 		percentilesDataKey:  attrlatency.TTFTPercentilesDataKey.WithNonEmptyProducerName(name),
 		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
-		state:               map[string]*endpointState{},
+	}, nil
+}
+
+// Reload validates updated observer parameters and shares the live observation
+// windows across generations when ring-buffer size and polling interval match.
+func (p *Observer) Reload(rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	cfg := DefaultConfig
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&cfg); err != nil {
+			return nil, nil, fmt.Errorf("failed to parse parameters for plugin %q: %w", p.typedName.Name, err)
+		}
+	}
+	resolved, err := cfg.resolve()
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid parameters for plugin %q: %w", p.typedName.Name, err)
+	}
+	prevCfg := *p.cfg.Load()
+	if resolved.windowSize != prevCfg.windowSize || resolved.interval != prevCfg.interval {
+		return nil, nil, fwkplugin.ErrReloadFallbackToFactory
+	}
+	core := p.observerCore
+	next := &Observer{
+		typedName:           p.typedName,
+		observerCore:        core,
+		percentilesDataKey:  p.percentilesDataKey,
+		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+	}
+	return next, func() {
+		core.cfg.Store(&resolved)
 	}, nil
 }
 
@@ -322,7 +359,7 @@ func (p *Observer) stateFor(endpointID string) *endpointState {
 	if state, ok = p.state[endpointID]; ok {
 		return state
 	}
-	state = &endpointState{tracker: newSlidingWindowTracker(p.cfg.windowSize)}
+	state = &endpointState{tracker: newSlidingWindowTracker(p.cfg.Load().windowSize)}
 	p.state[endpointID] = state
 	return state
 }

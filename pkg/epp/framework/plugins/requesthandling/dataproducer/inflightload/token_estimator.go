@@ -64,14 +64,9 @@ const (
 	ttsMaxFrames           = 4096
 )
 
-// SimpleTokenEstimator reads input tokens from the tokenized prompt and maps the
-// output-length bucket published by the outlen-bucket plugin to an output-token estimate,
-// bounded by the client-requested cap and an optional operator cap.
-type SimpleTokenEstimator struct {
-	// MaxEstimatedOutputTokens optionally caps the estimated output tokens
-	// regardless of the client-requested cap. nil means no cap.
-	MaxEstimatedOutputTokens *int64
-
+// unknownOutputStats holds the learned running average for UNKNOWN requests,
+// shared across online reloads so workload history survives parameter updates.
+type unknownOutputStats struct {
 	mu         sync.Mutex // guards unknownAvg and unknownN
 	unknownAvg float64
 	unknownN   int
@@ -80,10 +75,36 @@ type SimpleTokenEstimator struct {
 	unknownEst atomic.Int64
 }
 
+// SimpleTokenEstimator reads input tokens from the tokenized prompt and maps the
+// output-length bucket published by the outlen-bucket plugin to an output-token estimate,
+// bounded by the client-requested cap and an optional operator cap.
+type SimpleTokenEstimator struct {
+	// MaxEstimatedOutputTokens optionally caps the estimated output tokens
+	// regardless of the client-requested cap. nil means no cap.
+	MaxEstimatedOutputTokens *int64
+
+	stats *unknownOutputStats
+}
+
 // NewSimpleTokenEstimator returns a SimpleTokenEstimator with an optional operator
 // cap (maxOutput, nil for no cap) on the estimated output tokens.
 func NewSimpleTokenEstimator(maxOutput *int64) TokenEstimator {
-	return &SimpleTokenEstimator{MaxEstimatedOutputTokens: maxOutput}
+	return newSimpleTokenEstimatorWithStats(maxOutput, &unknownOutputStats{})
+}
+
+func newSimpleTokenEstimatorWithStats(maxOutput *int64, stats *unknownOutputStats) *SimpleTokenEstimator {
+	var capCopy *int64
+	if maxOutput != nil {
+		v := *maxOutput
+		capCopy = &v
+	}
+	if stats == nil {
+		stats = &unknownOutputStats{}
+	}
+	return &SimpleTokenEstimator{
+		MaxEstimatedOutputTokens: capCopy,
+		stats:                    stats,
+	}
 }
 
 // EstimateInput returns the input token count read from the tokenized prompt,
@@ -133,7 +154,9 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 	case outlenbucket.Short:
 		est = ShortOutputTokens
 	default:
-		est = e.unknownEst.Load()
+		if e.stats != nil {
+			est = e.stats.unknownEst.Load()
+		}
 		if est == 0 {
 			est = UnknownOutputTokens
 		}
@@ -144,15 +167,15 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 // ObserveOutput folds the completion tokens of a finished UNKNOWN request into the
 // UNKNOWN estimate. SHORT and LONG keep their flat estimates and are not observed.
 func (e *SimpleTokenEstimator) ObserveOutput(bucket outlenbucket.Bucket, completionTokens int64) {
-	if bucket != outlenbucket.Unknown || completionTokens <= 0 {
+	if bucket != outlenbucket.Unknown || completionTokens <= 0 || e.stats == nil {
 		return
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.unknownN = min(e.unknownN+1, unknownOutputWindow)
-	e.unknownAvg += (float64(completionTokens) - e.unknownAvg) / float64(e.unknownN)
-	e.unknownEst.Store(min(max(int64(e.unknownAvg), ShortOutputTokens), LongOutputTokens))
+	e.stats.mu.Lock()
+	defer e.stats.mu.Unlock()
+	e.stats.unknownN = min(e.stats.unknownN+1, unknownOutputWindow)
+	e.stats.unknownAvg += (float64(completionTokens) - e.stats.unknownAvg) / float64(e.stats.unknownN)
+	e.stats.unknownEst.Store(min(max(int64(e.stats.unknownAvg), ShortOutputTokens), LongOutputTokens))
 }
 
 // ttsOutputFrames estimates the codec frames a TTS request will generate.

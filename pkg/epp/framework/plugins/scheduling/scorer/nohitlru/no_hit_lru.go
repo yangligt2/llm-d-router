@@ -51,6 +51,7 @@ const (
 var _ scheduling.Scorer = &NoHitLRU{}
 var _ fwkrh.PreRequest = &NoHitLRU{}
 var _ plugin.ConsumerPlugin = &NoHitLRU{}
+var _ plugin.Reloadable = &NoHitLRU{}
 var _ plugin.StateDumper = &NoHitLRU{}
 
 // Parameters defines the parameters for the NoHitLRU scorer.
@@ -78,25 +79,8 @@ func (c *coldRequestState) Clone() plugin.StateData {
 	return &coldRequestState{isCold: c.isCold}
 }
 
-// Factory defines the factory function for the NoHitLRU
-func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
-	parameters := Parameters{}
-	if rawParameters != nil {
-		if err := rawParameters.Decode(&parameters); err != nil {
-			return nil, fmt.Errorf("failed to parse the parameters of the '%s' scorer - %w", NoHitLRUType, err)
-		}
-	}
-
-	// Note: We don't enforce that the prefix plugin exists here
-	// The scorer will gracefully handle missing prefix cache state as an optimization
-
-	return NewNoHitLRU(handle.Context(), name, &parameters), nil
-}
-
-// NewNoHitLRU creates a new NoHitLRU scorer
-func NewNoHitLRU(ctx context.Context, name string, params *Parameters) *NoHitLRU {
+func resolveParameters(params *Parameters) (int, plugin.DataKey) {
 	lruSize := defaultLRUSize
-
 	producerName := ""
 	if params != nil {
 		if params.PrefixMatchInfoProducerName != "" {
@@ -106,6 +90,34 @@ func NewNoHitLRU(ctx context.Context, name string, params *Parameters) *NoHitLRU
 			lruSize = params.LRUSize
 		}
 	}
+	return lruSize, attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(producerName)
+}
+
+// Factory defines the factory function for the NoHitLRU
+func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+	parameters := Parameters{}
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&parameters); err != nil {
+			return nil, fmt.Errorf("failed to parse the parameters of the '%s' scorer - %w", NoHitLRUType, err)
+		}
+	}
+	if parameters.LRUSize < 0 {
+		return nil, fmt.Errorf("invalid parameters of the '%s' scorer - lruSize must be non-negative, got %d", NoHitLRUType, parameters.LRUSize)
+	}
+
+	// Note: We don't enforce that the prefix plugin exists here
+	// The scorer will gracefully handle missing prefix cache state as an optimization
+
+	ctx := context.Background()
+	if handle != nil && handle.Context() != nil {
+		ctx = handle.Context()
+	}
+	return NewNoHitLRU(ctx, name, &parameters), nil
+}
+
+// NewNoHitLRU creates a new NoHitLRU scorer
+func NewNoHitLRU(ctx context.Context, name string, params *Parameters) *NoHitLRU {
+	lruSize, dk := resolveParameters(params)
 
 	lruCache, err := lru.New[string, struct{}](lruSize)
 	if err != nil {
@@ -116,8 +128,9 @@ func NewNoHitLRU(ctx context.Context, name string, params *Parameters) *NoHitLRU
 	return &NoHitLRU{
 		typedName:   plugin.TypedName{Type: NoHitLRUType, Name: name},
 		lruCache:    lruCache,
+		lruSize:     lruSize,
 		pluginState: plugin.NewPluginState(ctx),
-		dk:          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(producerName),
+		dk:          dk,
 	}
 }
 
@@ -127,8 +140,42 @@ func NewNoHitLRU(ctx context.Context, name string, params *Parameters) *NoHitLRU
 type NoHitLRU struct {
 	typedName   plugin.TypedName
 	lruCache    *lru.Cache[string, struct{}] // endpoint name -> dummy value (we only care about order)
+	lruSize     int
 	pluginState *plugin.PluginState
 	dk          plugin.DataKey
+}
+
+// Reload validates updated parameters and returns a new NoHitLRU sharing the
+// live LRU cache and request state, resizing the cache on commit when lruSize changes.
+func (s *NoHitLRU) Reload(rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	if s.lruCache == nil || s.pluginState == nil {
+		return nil, nil, plugin.ErrReloadFallbackToFactory
+	}
+	parameters := Parameters{}
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&parameters); err != nil {
+			return nil, nil, fmt.Errorf("failed to parse the parameters of the '%s' scorer - %w", NoHitLRUType, err)
+		}
+	}
+	if parameters.LRUSize < 0 {
+		return nil, nil, fmt.Errorf("invalid parameters of the '%s' scorer - lruSize must be non-negative, got %d", NoHitLRUType, parameters.LRUSize)
+	}
+	newLRUSize, dk := resolveParameters(&parameters)
+	next := &NoHitLRU{
+		typedName:   s.typedName,
+		lruCache:    s.lruCache,
+		lruSize:     newLRUSize,
+		pluginState: s.pluginState,
+		dk:          dk,
+	}
+	var commitFn plugin.CommitFunc
+	if newLRUSize != s.lruSize {
+		cache := s.lruCache
+		commitFn = func() {
+			cache.Resize(newLRUSize)
+		}
+	}
+	return next, commitFn, nil
 }
 
 // TypedName returns the typed name of the plugin.

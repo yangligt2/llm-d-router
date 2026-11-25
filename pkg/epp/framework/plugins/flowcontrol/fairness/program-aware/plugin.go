@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -108,23 +109,39 @@ var (
 	_ plugin.StateDumper          = &ProgramAwarePlugin{}
 	_ plugin.ProducerPlugin       = &ProgramAwarePlugin{}
 	_ plugin.ConsumerPlugin       = &ProgramAwarePlugin{}
+	_ plugin.Reloadable           = &ProgramAwarePlugin{}
 )
 
-func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+func decodeConfig(name string, parameters *json.Decoder) (Config, error) {
 	cfg := DefaultConfig()
 	if parameters != nil {
 		if err := parameters.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", ProgramAwarePluginType, name, err)
+			return Config{}, fmt.Errorf("invalid config for %s plugin %q: %w", ProgramAwarePluginType, name, err)
 		}
 	}
 	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
+		return Config{}, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
+	}
+	return cfg, nil
+}
+
+func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+	cfg, err := decodeConfig(name, parameters)
+	if err != nil {
+		return nil, err
 	}
 	strategy, err := newStrategy(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
 	}
-	p := &ProgramAwarePlugin{name: name, strategy: strategy}
+	var ctx context.Context
+	if handle != nil {
+		ctx = handle.Context()
+	}
+	sweep := time.Duration(cfg.EvictionSweepSeconds * float64(time.Second))
+	ttl := time.Duration(cfg.EvictionTTLSeconds * float64(time.Second))
+	core := newProgramCore(ctx, sweep, ttl, strategy)
+	p := &ProgramAwarePlugin{name: name, strategy: strategy, core: core}
 	if handle != nil {
 		if reg := handle.Metrics(); reg != nil {
 			for _, c := range GetCollectors() {
@@ -138,10 +155,9 @@ func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plu
 				}
 			}
 		}
-		if cfg.EvictionTTLSeconds > 0 {
-			interval := time.Duration(cfg.EvictionSweepSeconds * float64(time.Second))
-			ttl := time.Duration(cfg.EvictionTTLSeconds * float64(time.Second))
-			go p.runEviction(handle.Context(), interval, ttl)
+		if ttl > 0 && ctx != nil {
+			core.running = true
+			go core.runEviction()
 		}
 	}
 	return p, nil
@@ -159,11 +175,212 @@ func registerCollector(reg prometheus.Registerer, c prometheus.Collector) error 
 	return err
 }
 
+type programCore struct {
+	ctx            context.Context
+	programMetrics sync.Map // key: program ID (string), value: *ProgramMetrics
+
+	mu            sync.Mutex
+	evictionTTL   time.Duration
+	sweepInterval time.Duration
+	strategy      Strategy
+	reconfigCh    chan struct{}
+	running       bool
+}
+
+func newProgramCore(ctx context.Context, sweepInterval, evictionTTL time.Duration, strategy Strategy) *programCore {
+	return &programCore{
+		ctx:           ctx,
+		evictionTTL:   evictionTTL,
+		sweepInterval: sweepInterval,
+		strategy:      strategy,
+		reconfigCh:    make(chan struct{}, 1),
+	}
+}
+
+func (c *programCore) reconfigure(ctx context.Context, sweepInterval, evictionTTL time.Duration, strategy Strategy) {
+	c.mu.Lock()
+	if c.ctx == nil && ctx != nil {
+		c.ctx = ctx
+	}
+	c.sweepInterval = sweepInterval
+	c.evictionTTL = evictionTTL
+	c.strategy = strategy
+	startLoop := evictionTTL > 0 && !c.running && c.ctx != nil
+	if startLoop {
+		c.running = true
+	}
+	c.mu.Unlock()
+
+	if startLoop {
+		go c.runEviction()
+		return
+	}
+	select {
+	case c.reconfigCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *programCore) snapshotEviction() (time.Duration, time.Duration, Strategy) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sweepInterval, c.evictionTTL, c.strategy
+}
+
+func (c *programCore) runEviction() {
+	var (
+		ticker   *time.Ticker
+		tickCh   <-chan time.Time
+		curSweep time.Duration
+	)
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+
+	configureTicker := func() {
+		sweep, ttl, _ := c.snapshotEviction()
+		if ttl <= 0 || sweep <= 0 {
+			if ticker != nil {
+				ticker.Stop()
+				ticker = nil
+			}
+			tickCh = nil
+			curSweep = 0
+			return
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(sweep)
+			tickCh = ticker.C
+			curSweep = sweep
+			return
+		}
+		if sweep != curSweep {
+			ticker.Reset(sweep)
+			curSweep = sweep
+		}
+		tickCh = ticker.C
+	}
+
+	configureTicker()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.reconfigCh:
+			configureTicker()
+		case <-tickCh:
+			_, ttl, strategy := c.snapshotEviction()
+			if ttl > 0 {
+				c.evictIdle(ttl, strategy)
+			}
+		}
+	}
+}
+
+func (c *programCore) evictIdle(ttl time.Duration, strategy Strategy) {
+	now := time.Now()
+	c.programMetrics.Range(func(key, value any) bool {
+		m, ok := value.(*ProgramMetrics)
+		if !ok {
+			c.evictKey(key, strategy)
+			return true
+		}
+		if m.InFlight() != 0 {
+			return true
+		}
+		if now.Sub(m.LastCompletionTime()) <= ttl {
+			return true
+		}
+		c.evictKey(key, strategy)
+		return true
+	})
+}
+
+func (c *programCore) evictKey(key any, strategy Strategy) {
+	c.programMetrics.Delete(key)
+	if id, ok := key.(string); ok {
+		if strategy != nil {
+			strategy.EvictProgram(id)
+		}
+		DeleteSharedSeries(id)
+	}
+}
+
 type ProgramAwarePlugin struct {
 	name     string
 	strategy Strategy
 
-	programMetrics sync.Map // key: program ID (string), value: *ProgramMetrics
+	core     *programCore
+	lazyCore atomic.Pointer[programCore]
+}
+
+func (p *ProgramAwarePlugin) getCore() *programCore {
+	if p.core != nil {
+		return p.core
+	}
+	if c := p.lazyCore.Load(); c != nil {
+		return c
+	}
+	fresh := &programCore{
+		strategy:   p.strategy,
+		reconfigCh: make(chan struct{}, 1),
+	}
+	if p.lazyCore.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return p.lazyCore.Load()
+}
+
+// Reload validates updated parameters without mutating live state, preserving per-program
+// metrics across strategy changes and sharing LAS service history when LAS stays active.
+func (p *ProgramAwarePlugin) Reload(parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	cfg, err := decodeConfig(p.name, parameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	prevLAS, wasLAS := p.strategy.(*LASStrategy)
+	var sharedLASStore *lasStore
+	if wasLAS {
+		sharedLASStore = prevLAS.lasStore()
+	}
+	nextStrategy, err := newStrategyWithStore(cfg, sharedLASStore)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, p.name, err)
+	}
+	_, isLAS := nextStrategy.(*LASStrategy)
+	if !wasLAS && isLAS && handle != nil {
+		if reg := handle.Metrics(); reg != nil {
+			for _, c := range nextStrategy.Collectors() {
+				if err := registerCollector(reg, c); err != nil {
+					return nil, nil, fmt.Errorf("%s plugin %q: registering metrics: %w", ProgramAwarePluginType, p.name, err)
+				}
+			}
+		}
+	}
+
+	core := p.getCore()
+	next := &ProgramAwarePlugin{
+		name:     p.name,
+		strategy: nextStrategy,
+		core:     core,
+	}
+
+	newSweep := time.Duration(cfg.EvictionSweepSeconds * float64(time.Second))
+	newTTL := time.Duration(cfg.EvictionTTLSeconds * float64(time.Second))
+	var handleCtx context.Context
+	if handle != nil {
+		handleCtx = handle.Context()
+	}
+
+	commit := func() {
+		if wasLAS && !isLAS {
+			attainedServiceTokens.Reset()
+		}
+		core.reconfigure(handleCtx, newSweep, newTTL, nextStrategy)
+	}
+	return next, commit, nil
 }
 
 func (p *ProgramAwarePlugin) TypedName() plugin.TypedName {
@@ -198,7 +415,7 @@ func (p *ProgramAwarePlugin) DumpState() (json.RawMessage, error) {
 	var totalPrograms int
 	var totalInFlight int64
 	var sum, sumSq, n float64
-	p.programMetrics.Range(func(_, value any) bool {
+	p.getCore().programMetrics.Range(func(_, value any) bool {
 		totalPrograms++
 		m, ok := value.(*ProgramMetrics)
 		if !ok {
@@ -231,7 +448,8 @@ func (p *ProgramAwarePlugin) getStrategy() Strategy {
 }
 
 func (p *ProgramAwarePlugin) getOrCreateMetrics(programID string) *ProgramMetrics {
-	if a, ok := p.programMetrics.Load(programID); ok {
+	core := p.getCore()
+	if a, ok := core.programMetrics.Load(programID); ok {
 		if m, ok := a.(*ProgramMetrics); ok {
 			return m
 		}
@@ -239,11 +457,11 @@ func (p *ProgramAwarePlugin) getOrCreateMetrics(programID string) *ProgramMetric
 	// Seed lastCompletionTime so a program seen but never completing still
 	// becomes evictable after ttl.
 	fresh := &ProgramMetrics{lastCompletionTime: time.Now()}
-	actual, _ := p.programMetrics.LoadOrStore(programID, fresh)
+	actual, _ := core.programMetrics.LoadOrStore(programID, fresh)
 	if m, ok := actual.(*ProgramMetrics); ok {
 		return m
 	}
-	p.programMetrics.Store(programID, fresh)
+	core.programMetrics.Store(programID, fresh)
 	return fresh
 }
 
@@ -323,46 +541,14 @@ func (p *ProgramAwarePlugin) ResponseBody(_ context.Context, request *fwksched.I
 	metrics.RecordCompletion(time.Now())
 }
 
-func (p *ProgramAwarePlugin) runEviction(ctx context.Context, interval, ttl time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			p.evictIdle(ttl)
-		}
-	}
-}
-
 // evictIdle is best-effort: a request landing strictly after the gate can
 // recreate a freshly-deleted entry via getOrCreateMetrics.
 func (p *ProgramAwarePlugin) evictIdle(ttl time.Duration) {
-	now := time.Now()
-	p.programMetrics.Range(func(key, value any) bool {
-		m, ok := value.(*ProgramMetrics)
-		if !ok {
-			p.evictKey(key)
-			return true
-		}
-		if m.InFlight() != 0 {
-			return true
-		}
-		if now.Sub(m.LastCompletionTime()) <= ttl {
-			return true
-		}
-		p.evictKey(key)
-		return true
-	})
+	p.getCore().evictIdle(ttl, p.getStrategy())
 }
 
 func (p *ProgramAwarePlugin) evictKey(key any) {
-	p.programMetrics.Delete(key)
-	if id, ok := key.(string); ok {
-		p.getStrategy().EvictProgram(id)
-		DeleteSharedSeries(id)
-	}
+	p.getCore().evictKey(key, p.getStrategy())
 }
 
 // jainFairnessIndex returns Jain's fairness index for the given sum, sum of
@@ -379,7 +565,7 @@ func jainFairnessIndex(sum, sumSq, n float64) float64 {
 // time per program. Programs with no wait observations are skipped.
 func (p *ProgramAwarePlugin) computeFairnessIndex() float64 {
 	var sum, sumSq, n float64
-	p.programMetrics.Range(func(_, value any) bool {
+	p.getCore().programMetrics.Range(func(_, value any) bool {
 		m, ok := value.(*ProgramMetrics)
 		if !ok {
 			return true

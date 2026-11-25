@@ -49,7 +49,16 @@ const produceTimeoutMargin = 300 * time.Millisecond
 var (
 	_ fwkrh.DataProducer         = &dataProducer{}
 	_ fwkrh.TimeoutAwareProducer = &dataProducer{}
+	_ plugin.Reloadable          = &dataProducer{}
 )
+
+type batchCoordinator struct {
+	mu                sync.Mutex
+	batch             *batch
+	maxPerReplica     int
+	minColocateBlocks int
+	byTokens          bool
+}
 
 // dataProducer batches requests within a window and assigns each to a replica
 // so prompt-sharing samples co-locate.
@@ -60,8 +69,7 @@ type dataProducer struct {
 	maxBlocks int
 	dk        plugin.DataKey
 
-	mu    sync.Mutex
-	batch *batch
+	*batchCoordinator
 }
 
 // TypedName returns the type and name of the plugin.
@@ -131,6 +139,11 @@ func newDataProducer(_ context.Context, name string, cfg config) (*dataProducer,
 		window:    time.Duration(cfg.WindowDurationMs) * time.Millisecond,
 		maxBlocks: maxBlocks,
 		dk:        attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		batchCoordinator: &batchCoordinator{
+			maxPerReplica:     cfg.MaxPerReplica,
+			minColocateBlocks: cfg.MinColocateBlocks,
+			byTokens:          cfg.BalanceBy == balanceByTokens,
+		},
 	}, nil
 }
 
@@ -197,10 +210,42 @@ func (p *dataProducer) seal(b *batch) {
 		p.batch = nil
 	}
 	entries := b.entries
+	maxPerReplica := p.maxPerReplica
+	minColocateBlocks := p.minColocateBlocks
+	byTokens := p.byTokens
 	p.mu.Unlock()
 
-	assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
+	assign(entries, maxPerReplica, minColocateBlocks, byTokens)
 	close(b.sealed)
+}
+
+// Reload validates updated parameters and returns a new producer sharing the
+// active batch coordinator when blockSizeTokens is unchanged.
+func (p *dataProducer) Reload(rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	parameters := defaultConfig
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&parameters); err != nil {
+			return nil, nil, fmt.Errorf("failed to unmarshal burst prefix cache parameters: %w", err)
+		}
+	}
+	if handle == nil {
+		return nil, nil, errors.New("plugin handle is required")
+	}
+	next, err := newDataProducer(handle.Context(), p.typedName.Name, parameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	if next.config.BlockSizeTokens != p.config.BlockSizeTokens {
+		return nil, nil, plugin.ErrReloadFallbackToFactory
+	}
+	next.batchCoordinator = p.batchCoordinator
+	return next, func() {
+		p.mu.Lock()
+		p.maxPerReplica = next.config.MaxPerReplica
+		p.minColocateBlocks = next.config.MinColocateBlocks
+		p.byTokens = next.config.BalanceBy == balanceByTokens
+		p.mu.Unlock()
+	}, nil
 }
 
 // Factory is the factory function for the burst prefix cache producer plugin.

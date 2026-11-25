@@ -110,7 +110,7 @@ func podEvent(t *testing.T, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.No
 
 func seedPods(t *testing.T, screener *Screener, pods ...*corev1.Pod) {
 	t.Helper()
-	handler := &podNotificationHandler{screener: screener}
+	handler := &podNotificationHandler{core: screener.rolloutCore}
 	for _, pod := range pods {
 		if err := handler.Extract(context.Background(), podEvent(t, pod, fwkdl.EventAddOrUpdate)); err != nil {
 			t.Fatalf("seed pod %s: %v", pod.Name, err)
@@ -191,7 +191,7 @@ func (r *captureRegistrar) Register(registration fwkdl.PendingRegistration) erro
 
 func TestPodNotificationsTrackLabeledPodsAndCountOnlyReadyPods(t *testing.T) {
 	screener := newTestScreener(validConfig())
-	handler := &podNotificationHandler{screener: screener}
+	handler := &podNotificationHandler{core: screener.rolloutCore}
 	inScope := readyPod("p1", "v1", "prefill")
 	outOfScope := readyPod("p2", "v2", "decode")
 	outOfScope.Labels["disaggregatedset.x-k8s.io/name"] = "other"
@@ -234,7 +234,7 @@ func TestPodNotificationsRefreshCachedRevisionShares(t *testing.T) {
 		t.Fatalf("unexpected initial shares: %#v", distribution.shares)
 	}
 
-	handler := &podNotificationHandler{screener: screener}
+	handler := &podNotificationHandler{core: screener.rolloutCore}
 	movedToV2 := v1Decode.DeepCopy()
 	movedToV2.Labels[testRevLabel] = "v2"
 	if err := handler.Extract(context.Background(), podEvent(t, movedToV2, fwkdl.EventAddOrUpdate)); err != nil {
@@ -566,7 +566,7 @@ func TestScreenerCoordinatesOnlyWhileMultipleRevisionsAreObserved(t *testing.T) 
 		t.Fatalf("NotReady revision affected traffic shares: %#v", distribution.shares)
 	}
 
-	handler := &podNotificationHandler{screener: screener}
+	handler := &podNotificationHandler{core: screener.rolloutCore}
 	if err := handler.Extract(context.Background(), podEvent(t, v2Pending, fwkdl.EventDelete)); err != nil {
 		t.Fatal(err)
 	}

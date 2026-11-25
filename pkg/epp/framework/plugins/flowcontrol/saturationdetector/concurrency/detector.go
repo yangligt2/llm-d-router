@@ -49,24 +49,41 @@ func ConcurrencyDetectorFactory(
 	params *json.Decoder,
 	handle fwkplugin.Handle,
 ) (fwkplugin.Plugin, error) {
+	cfg, err := decodeConfig(params)
+	if err != nil {
+		return nil, err
+	}
+	return newDetector(name, *cfg, loggerFromHandle(handle)), nil
+}
+
+func decodeConfig(params *json.Decoder) (*config, error) {
 	var apiCfg apiConfig
 	if params != nil {
 		if err := params.Decode(&apiCfg); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal concurrency detector config: %w", err)
 		}
 	}
-	cfg, err := buildConfig(&apiCfg)
-	if err != nil {
-		return nil, err
+	return buildConfig(&apiCfg)
+}
+
+func loggerFromHandle(handle fwkplugin.Handle) logr.Logger {
+	if handle == nil || handle.Context() == nil {
+		return logr.Discard()
 	}
-	return newDetector(name, *cfg, log.FromContext(handle.Context())), nil
+	return log.FromContext(handle.Context())
 }
 
 var (
 	_ fwksched.Filter                        = &detector{}
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
+	_ fwkplugin.Reloadable                   = &detector{}
 )
+
+type reservationTracker struct {
+	dispatchReservations sync.Map
+	pendingDispatches    atomic.Int64
+}
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
 type detector struct {
@@ -74,12 +91,18 @@ type detector struct {
 	typedName                    fwkplugin.TypedName
 	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
-	dispatchReservations         sync.Map
-	pendingDispatches            atomic.Int64
+	reservations                 *reservationTracker
 }
 
 // newDetector creates a new instance of the Concurrency Detector.
 func newDetector(name string, cfg config, logger logr.Logger) *detector {
+	return newDetectorWithReservations(name, cfg, &reservationTracker{}, logger)
+}
+
+func newDetectorWithReservations(name string, cfg config, reservations *reservationTracker, logger logr.Logger) *detector {
+	if reservations == nil {
+		reservations = &reservationTracker{}
+	}
 	typedName := fwkplugin.TypedName{
 		Type: ConcurrencyDetectorType,
 		Name: name,
@@ -104,7 +127,17 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		typedName:                    typedName,
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
+		reservations:                 reservations,
 	}
+}
+
+// Reload validates the updated parameters and returns a new detector sharing active dispatch reservations.
+func (d *detector) Reload(params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	cfg, err := decodeConfig(params)
+	if err != nil {
+		return nil, nil, err
+	}
+	return newDetectorWithReservations(d.typedName.Name, *cfg, d.reservations, loggerFromHandle(handle)), nil, nil
 }
 
 // TypedName returns the type and name tuple of this plugin instance.
@@ -140,10 +173,10 @@ func (d *detector) ReserveDispatch(requestID string) bool {
 	if requestID == "" {
 		return false
 	}
-	if _, loaded := d.dispatchReservations.LoadOrStore(requestID, struct{}{}); loaded {
+	if _, loaded := d.reservations.dispatchReservations.LoadOrStore(requestID, struct{}{}); loaded {
 		return false
 	}
-	d.pendingDispatches.Add(1)
+	d.reservations.pendingDispatches.Add(1)
 	return true
 }
 
@@ -152,10 +185,10 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 	if requestID == "" {
 		return false
 	}
-	if _, loaded := d.dispatchReservations.LoadAndDelete(requestID); !loaded {
+	if _, loaded := d.reservations.dispatchReservations.LoadAndDelete(requestID); !loaded {
 		return false
 	}
-	d.pendingDispatches.Add(-1)
+	d.reservations.pendingDispatches.Add(-1)
 	return true
 }
 
@@ -212,7 +245,7 @@ func (d *detector) Saturation(_ context.Context, endpoints []datalayer.Endpoint)
 			ratio(load.Tokens, d.config.maxTokenConcurrency),
 		)
 	}
-	pendingDispatches := d.pendingDispatches.Load()
+	pendingDispatches := d.reservations.pendingDispatches.Load()
 
 	switch d.config.mode {
 	case modeTokens:

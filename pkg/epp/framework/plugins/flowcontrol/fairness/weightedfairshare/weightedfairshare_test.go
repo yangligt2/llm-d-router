@@ -256,7 +256,7 @@ func TestWeight_FromConfigOnly(t *testing.T) {
 	forged := map[string]string{"x-llm-d-inference-fairness-weight": "999"}
 	_, err := p.Pick(context.Background(), band(&minVirtualService{}, queue("team-a", 0, time.Now(), forged)))
 	require.NoError(t, err)
-	assert.Equal(t, 7.0, testutil.ToFloat64(p.weightGauge.WithLabelValues("team-a", "0")))
+	assert.Equal(t, 7.0, testutil.ToFloat64(p.core.weightGauge.WithLabelValues("team-a", "0")))
 }
 
 // Completed cost is divided by weight: 400 tokens at weight 4 is virtual service 100, and the
@@ -266,7 +266,7 @@ func TestResponseBody_PublishesVirtualService(t *testing.T) {
 
 	complete(p, "alpha", 3, 400, 0)
 
-	assert.InDelta(t, 100.0, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("alpha", "3")), 1e-9)
+	assert.InDelta(t, 100.0, testutil.ToFloat64(p.core.vserviceGauge.WithLabelValues("alpha", "3")), 1e-9)
 }
 
 // alpha (weight 3, cost 300) is at 100 and beta (weight 1, cost 150) at 150, so alpha is picked
@@ -346,7 +346,7 @@ func TestPick_PublishesRaise(t *testing.T) {
 	_, err := p.Pick(context.Background(), band(state, queue("busy", 0, now, nil), queue("joiner", 0, now, nil)))
 
 	require.NoError(t, err)
-	assert.InDelta(t, state.virtualService, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("joiner", "0")), 1e-9)
+	assert.InDelta(t, state.virtualService, testutil.ToFloat64(p.core.vserviceGauge.WithLabelValues("joiner", "0")), 1e-9)
 	assert.Positive(t, state.virtualService)
 }
 
@@ -400,8 +400,8 @@ func TestPrune_DropsIdleFlows(t *testing.T) {
 
 	p.prune(later)
 
-	_, staleOK := p.state.Load(flowcontrol.FlowKey{ID: "stale"})
-	_, freshOK := p.state.Load(flowcontrol.FlowKey{ID: "fresh"})
+	_, staleOK := p.core.state.Load(flowcontrol.FlowKey{ID: "stale"})
+	_, freshOK := p.core.state.Load(flowcontrol.FlowKey{ID: "fresh"})
 	assert.False(t, staleOK)
 	assert.True(t, freshOK)
 }

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -48,19 +49,40 @@ const (
 // PluginStateCore owns the cancellable context and optional io.Closer of a
 // plugin state lifecycle across one or more reference-counted generations.
 type PluginStateCore struct {
-	refs      atomic.Int32
-	cancel    context.CancelFunc
-	closer    io.Closer
-	closeOnce sync.Once
+	refs          atomic.Int32
+	ctx           context.Context
+	cancel        context.CancelFunc
+	closer        io.Closer
+	closeOnce     sync.Once
+	runtimeHandle atomic.Pointer[fwkplugin.Handle]
 }
 
-func newPluginStateCore(cancel context.CancelFunc, p fwkplugin.Plugin) *PluginStateCore {
-	core := &PluginStateCore{cancel: cancel}
-	if closer, ok := p.(io.Closer); ok {
-		core.closer = closer
+// Context returns the lifecycle context shared by all generations retaining c.
+func (c *PluginStateCore) Context() context.Context {
+	if c == nil {
+		return nil
 	}
-	core.refs.Store(1)
-	return core
+	return c.ctx
+}
+
+// SetRuntimeHandle updates the active generation handle consulted by background
+// goroutines invoking PodList or CrossReplicaSyncer on a shared core.
+func (c *PluginStateCore) SetRuntimeHandle(h fwkplugin.Handle) {
+	if c == nil || h == nil {
+		return
+	}
+	c.runtimeHandle.Store(&h)
+}
+
+func (c *PluginStateCore) activeRuntimeHandle() fwkplugin.Handle {
+	if c == nil {
+		return nil
+	}
+	ptr := c.runtimeHandle.Load()
+	if ptr == nil {
+		return nil
+	}
+	return *ptr
 }
 
 // Retain increments the generation reference count on c.
@@ -123,11 +145,13 @@ type StagePool struct {
 	prev           map[string]*ManagedPlugin
 	metricsSession *StageSession
 
-	mu       sync.Mutex
-	resolved map[string]*ManagedPlugin
-	retained []*PluginStateCore
-	created  []*PluginStateCore
-	done     bool
+	mu          sync.Mutex
+	resolved    map[string]*ManagedPlugin
+	retained    []*PluginStateCore
+	created     []*PluginStateCore
+	commitHooks []fwkplugin.CommitFunc
+	baseHandles map[*PluginStateCore]fwkplugin.Handle
+	done        bool
 }
 
 // NewStagePool creates a StagePool for building generation from prev.
@@ -143,10 +167,21 @@ func NewStagePool(
 		prev:           prev,
 		metricsSession: metricsSession,
 		resolved:       make(map[string]*ManagedPlugin),
+		baseHandles:    make(map[*PluginStateCore]fwkplugin.Handle),
 	}
 }
 
-// Resolve instantiates or reuses the named plugin for the candidate generation.
+// Lookup returns the ManagedPlugin staged under name, or nil if absent.
+func (p *StagePool) Lookup(name string) *ManagedPlugin {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.resolved[name]
+}
+
+// Resolve instantiates, reloads, or reuses the named plugin for the candidate generation.
 func (p *StagePool) Resolve(name, pluginType string, rawParams json.RawMessage, baseHandle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	canonParams := CanonicalizeJSON(rawParams)
 	prevEntry := p.prev[name]
@@ -158,9 +193,61 @@ func (p *StagePool) Resolve(name, pluginType string, rawParams json.RawMessage, 
 		reused.Origin = PluginOriginReused
 		p.mu.Lock()
 		p.retained = append(p.retained, prevEntry.Core)
+		if baseHandle != nil && prevEntry.Core != nil {
+			p.baseHandles[prevEntry.Core] = baseHandle
+		}
 		p.resolved[name] = &reused
 		p.mu.Unlock()
 		return reused.Plugin, nil
+	}
+
+	if prevEntry != nil && prevEntry.Type == pluginType {
+		if reloadable, ok := prevEntry.Plugin.(fwkplugin.Reloadable); ok {
+			coreCtx := prevEntry.Core.Context()
+			if coreCtx == nil {
+				coreCtx = p.servingCtx
+			}
+			priorSummary := summarizeHandlePlugins(baseHandle)
+			th := newTrackedHandle(coreCtx, baseHandle, p.metricsSession.Scope(name), prevEntry.Core)
+			var decoder *json.Decoder
+			if len(rawParams) > 0 {
+				decoder = fwkplugin.StrictDecoder(rawParams)
+			}
+			reloadedInst, commitFn, err := reloadable.Reload(decoder, th)
+			if err == nil {
+				prevEntry.Core.Retain()
+				p.metricsSession.MarkPluginRetained(name)
+				lookedUp, readAll, readProfiles, capturedProfiles := th.snapshot()
+				entry := &ManagedPlugin{
+					Name:                name,
+					Type:                pluginType,
+					CanonicalParams:     canonParams,
+					Plugin:              reloadedInst,
+					Origin:              PluginOriginReloaded,
+					SinceGeneration:     prevEntry.SinceGeneration,
+					Core:                prevEntry.Core,
+					lookedUpPlugins:     lookedUp,
+					readAllPlugins:      readAll,
+					priorPluginsSummary: priorSummary,
+					readProfileNames:    readProfiles,
+					profileNames:        capturedProfiles,
+				}
+				p.mu.Lock()
+				p.retained = append(p.retained, prevEntry.Core)
+				if commitFn != nil {
+					p.commitHooks = append(p.commitHooks, commitFn)
+				}
+				if baseHandle != nil && prevEntry.Core != nil {
+					p.baseHandles[prevEntry.Core] = baseHandle
+				}
+				p.resolved[name] = entry
+				p.mu.Unlock()
+				return reloadedInst, nil
+			}
+			if !errors.Is(err, fwkplugin.ErrReloadFallbackToFactory) {
+				return nil, err
+			}
+		}
 	}
 
 	factory, ok := fwkplugin.Registry[pluginType]
@@ -177,7 +264,15 @@ func (p *StagePool) Resolve(name, pluginType string, rawParams json.RawMessage, 
 	}
 	pluginCtx, cancel := context.WithCancel(parentCtx)
 	priorSummary := summarizeHandlePlugins(baseHandle)
-	th := newTrackedHandle(pluginCtx, baseHandle, p.metricsSession.Scope(name))
+	core := &PluginStateCore{
+		ctx:    pluginCtx,
+		cancel: cancel,
+	}
+	if baseHandle != nil {
+		core.runtimeHandle.Store(&baseHandle)
+	}
+	core.refs.Store(1)
+	th := newTrackedHandle(pluginCtx, baseHandle, p.metricsSession.Scope(name), core)
 
 	var decoder *json.Decoder
 	if len(rawParams) > 0 {
@@ -188,8 +283,10 @@ func (p *StagePool) Resolve(name, pluginType string, rawParams json.RawMessage, 
 		cancel()
 		return nil, err
 	}
+	if closer, ok := inst.(io.Closer); ok {
+		core.closer = closer
+	}
 
-	core := newPluginStateCore(cancel, inst)
 	origin := PluginOriginAdded
 	if p.generation == 1 {
 		origin = PluginOriginStartup
@@ -197,6 +294,7 @@ func (p *StagePool) Resolve(name, pluginType string, rawParams json.RawMessage, 
 		origin = PluginOriginReloaded
 	}
 
+	lookedUp, readAll, readProfiles, capturedProfiles := th.snapshot()
 	entry := &ManagedPlugin{
 		Name:                name,
 		Type:                pluginType,
@@ -205,15 +303,18 @@ func (p *StagePool) Resolve(name, pluginType string, rawParams json.RawMessage, 
 		Origin:              origin,
 		SinceGeneration:     p.generation,
 		Core:                core,
-		lookedUpPlugins:     th.lookedUp,
-		readAllPlugins:      th.readAllPlugins,
+		lookedUpPlugins:     lookedUp,
+		readAllPlugins:      readAll,
 		priorPluginsSummary: priorSummary,
-		readProfileNames:    th.readProfileNames,
-		profileNames:        th.capturedProfiles,
+		readProfileNames:    readProfiles,
+		profileNames:        capturedProfiles,
 	}
 
 	p.mu.Lock()
 	p.created = append(p.created, core)
+	if baseHandle != nil {
+		p.baseHandles[core] = baseHandle
+	}
 	p.resolved[name] = entry
 	p.mu.Unlock()
 	return inst, nil
@@ -246,15 +347,26 @@ func (p *StagePool) NewlyCreatedPlugins() []fwkplugin.Plugin {
 	return out
 }
 
-// Commit finalizes the StagePool and returns the committed ManagedPlugin map
-// and transition summary.
+// Commit finalizes the StagePool, runs CommitFuncs for reloaded plugins, and
+// returns the committed ManagedPlugin map and transition summary.
 func (p *StagePool) Commit() (map[string]*ManagedPlugin, StageDiff) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.done = true
+	hooks := slices.Clone(p.commitHooks)
+	p.commitHooks = nil
+	baseHandles := maps.Clone(p.baseHandles)
+	p.baseHandles = nil
+	committed := maps.Clone(p.resolved)
+	p.mu.Unlock()
+
+	for core, bh := range baseHandles {
+		core.SetRuntimeHandle(bh)
+	}
+	for _, fn := range hooks {
+		fn()
+	}
 	p.metricsSession.Commit()
 
-	committed := maps.Clone(p.resolved)
 	var diff StageDiff
 	for _, name := range slices.Sorted(maps.Keys(committed)) {
 		switch committed[name].Origin {
@@ -275,7 +387,7 @@ func (p *StagePool) Commit() (map[string]*ManagedPlugin, StageDiff) {
 }
 
 // Abort rolls back all retained core references, cancels newly created plugin
-// contexts, and aborts staged metric collectors.
+// contexts, and aborts staged metric collectors without running CommitFuncs.
 func (p *StagePool) Abort() {
 	p.mu.Lock()
 	if p.done {
@@ -287,6 +399,8 @@ func (p *StagePool) Abort() {
 	created := p.created
 	p.retained = nil
 	p.created = nil
+	p.commitHooks = nil
+	p.baseHandles = nil
 	p.mu.Unlock()
 
 	p.metricsSession.Abort()
@@ -374,16 +488,20 @@ func CanonicalizeJSON(raw json.RawMessage) []byte {
 }
 
 type trackedHandle struct {
-	base             fwkplugin.Handle
-	ctx              context.Context
-	metricsRecorder  fwkplugin.MetricsRecorder
+	base            fwkplugin.Handle
+	ctx             context.Context
+	metricsRecorder fwkplugin.MetricsRecorder
+	core            *PluginStateCore
+
+	mu               sync.Mutex
+	sealTracking     bool
 	lookedUp         map[string]fwkplugin.Plugin
 	readAllPlugins   bool
 	readProfileNames bool
 	capturedProfiles sets.Set[string]
 }
 
-func newTrackedHandle(ctx context.Context, base fwkplugin.Handle, recorder fwkplugin.MetricsRecorder) *trackedHandle {
+func newTrackedHandle(ctx context.Context, base fwkplugin.Handle, recorder fwkplugin.MetricsRecorder, core *PluginStateCore) *trackedHandle {
 	if recorder == nil && base != nil {
 		recorder = base.Metrics()
 	}
@@ -391,8 +509,16 @@ func newTrackedHandle(ctx context.Context, base fwkplugin.Handle, recorder fwkpl
 		base:            base,
 		ctx:             ctx,
 		metricsRecorder: recorder,
+		core:            core,
 		lookedUp:        make(map[string]fwkplugin.Plugin),
 	}
+}
+
+func (t *trackedHandle) snapshot() (map[string]fwkplugin.Plugin, bool, bool, sets.Set[string]) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sealTracking = true
+	return maps.Clone(t.lookedUp), t.readAllPlugins, t.readProfileNames, t.capturedProfiles.Clone()
 }
 
 func (t *trackedHandle) Context() context.Context {
@@ -404,7 +530,11 @@ func (t *trackedHandle) Plugin(name string) fwkplugin.Plugin {
 		return nil
 	}
 	plg := t.base.Plugin(name)
-	t.lookedUp[name] = plg
+	t.mu.Lock()
+	if !t.sealTracking {
+		t.lookedUp[name] = plg
+	}
+	t.mu.Unlock()
 	return plg
 }
 
@@ -415,7 +545,11 @@ func (t *trackedHandle) AddPlugin(name string, plugin fwkplugin.Plugin) {
 }
 
 func (t *trackedHandle) GetAllPlugins() []fwkplugin.Plugin {
-	t.readAllPlugins = true
+	t.mu.Lock()
+	if !t.sealTracking {
+		t.readAllPlugins = true
+	}
+	t.mu.Unlock()
 	if t.base == nil {
 		return nil
 	}
@@ -423,7 +557,11 @@ func (t *trackedHandle) GetAllPlugins() []fwkplugin.Plugin {
 }
 
 func (t *trackedHandle) GetAllPluginsWithNames() map[string]fwkplugin.Plugin {
-	t.readAllPlugins = true
+	t.mu.Lock()
+	if !t.sealTracking {
+		t.readAllPlugins = true
+	}
+	t.mu.Unlock()
 	if t.base == nil {
 		return nil
 	}
@@ -431,6 +569,9 @@ func (t *trackedHandle) GetAllPluginsWithNames() map[string]fwkplugin.Plugin {
 }
 
 func (t *trackedHandle) PodList() []types.NamespacedName {
+	if rh := t.core.activeRuntimeHandle(); rh != nil {
+		return rh.PodList()
+	}
 	if t.base == nil {
 		return nil
 	}
@@ -442,6 +583,9 @@ func (t *trackedHandle) Metrics() fwkplugin.MetricsRecorder {
 }
 
 func (t *trackedHandle) CrossReplicaSyncer() fwkplugin.Plugin {
+	if rh := t.core.activeRuntimeHandle(); rh != nil {
+		return rh.CrossReplicaSyncer()
+	}
 	if t.base == nil {
 		return nil
 	}
@@ -462,11 +606,20 @@ func (t *trackedHandle) RefreshMetricsInterval() time.Duration {
 }
 
 func (t *trackedHandle) SchedulingProfileNames() sets.Set[string] {
-	t.readProfileNames = true
 	if t.base == nil {
+		t.mu.Lock()
+		if !t.sealTracking {
+			t.readProfileNames = true
+		}
+		t.mu.Unlock()
 		return nil
 	}
 	names := t.base.SchedulingProfileNames()
-	t.capturedProfiles = names.Clone()
+	t.mu.Lock()
+	if !t.sealTracking {
+		t.readProfileNames = true
+		t.capturedProfiles = names.Clone()
+	}
+	t.mu.Unlock()
 	return names
 }

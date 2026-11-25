@@ -21,8 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -119,6 +121,65 @@ func (s SessionIDSource) validate() error {
 	return nil
 }
 
+type bindingCore struct {
+	ctx                context.Context
+	mu                 sync.Mutex
+	bindings           sync.Map // session identifier -> binding
+	pluginState        *plugin.PluginState
+	pluginStateOnce    sync.Once
+	ttlNanos           atomic.Int64
+	sweepIntervalNanos atomic.Int64
+	reconfigCh         chan struct{}
+	evictionOnce       sync.Once
+}
+
+func newBindingCore(ctx context.Context, ttl, sweepInterval time.Duration) *bindingCore {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c := &bindingCore{
+		ctx:        ctx,
+		reconfigCh: make(chan struct{}, 1),
+	}
+	c.ttlNanos.Store(int64(ttl))
+	c.sweepIntervalNanos.Store(int64(sweepInterval))
+	return c
+}
+
+func (c *bindingCore) state() *plugin.PluginState {
+	c.pluginStateOnce.Do(func() {
+		c.pluginState = plugin.NewPluginState(c.ctx)
+	})
+	return c.pluginState
+}
+
+func (c *bindingCore) startEviction() {
+	_ = c.state()
+	c.evictionOnce.Do(func() {
+		go c.runEviction()
+	})
+}
+
+func (c *bindingCore) reconfigure(ttl, sweepInterval time.Duration) {
+	c.ttlNanos.Store(int64(ttl))
+	c.sweepIntervalNanos.Store(int64(sweepInterval))
+	select {
+	case c.reconfigCh <- struct{}{}:
+	default:
+	}
+}
+
+func handleContext(handle plugin.Handle) context.Context {
+	if handle != nil && handle.Context() != nil {
+		return handle.Context()
+	}
+	return context.Background()
+}
+
+func durationFromSeconds(seconds float64) time.Duration {
+	return time.Duration(seconds * float64(time.Second))
+}
+
 // SessionIDHeader maps an opaque client-supplied session identifier to a pod
 // via a bounded, TTL-evicted binding store. It does not place sessions: an
 // unbound session, or one whose bound pod is absent from the candidate set,
@@ -131,18 +192,12 @@ func (s SessionIDSource) validate() error {
 // ResponseHeader is a no-op. Each plugin embeds it and adds only its own output
 // method.
 type SessionIDHeader struct {
+	*bindingCore
 	sources     []SessionIDSource
 	profileName string
-	// pluginKey keys the Choose->PreRequest presence handoff and labels the
+	// pluginKey keys the Choose->PreRequest presence record and labels the
 	// plugin in logs; the owning scorer/filter passes its own plugin type.
-	pluginKey     plugin.StateKey
-	ttl           time.Duration
-	sweepInterval time.Duration
-	// mu serializes each bind/migrate/evict sequence so a first-bind cannot race
-	// a concurrent sweep and leave the binding store inconsistent.
-	mu          sync.Mutex
-	bindings    sync.Map // session identifier -> binding
-	pluginState *plugin.PluginState
+	pluginKey plugin.StateKey
 }
 
 // Consumes declares the request attributes the configured sources read. They
@@ -186,18 +241,62 @@ func (b *boundPodPresence) Clone() plugin.StateData {
 
 // NewSessionIDHeader builds the shared session_id strategy implementation and
 // starts its eviction sweep for the plugin's lifetime. pluginKey is the owning
-// plugin's type, used for the PluginState handoff key and log labels.
+// plugin's type, used for the PluginState key and log labels.
 func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey plugin.StateKey, handle plugin.Handle) *SessionIDHeader {
-	s := &SessionIDHeader{
-		sources:       config.Sources,
-		profileName:   profileName,
-		pluginKey:     pluginKey,
-		ttl:           time.Duration(config.EvictionTTLSeconds * float64(time.Second)),
-		sweepInterval: time.Duration(config.EvictionSweepSeconds * float64(time.Second)),
-		pluginState:   plugin.NewPluginState(handle.Context()),
+	core := newBindingCore(
+		handleContext(handle),
+		durationFromSeconds(config.EvictionTTLSeconds),
+		durationFromSeconds(config.EvictionSweepSeconds),
+	)
+	core.startEviction()
+	return &SessionIDHeader{
+		bindingCore: core,
+		sources:     slices.Clone(config.Sources),
+		profileName: profileName,
+		pluginKey:   pluginKey,
 	}
-	go s.runEviction(handle.Context(), s.sweepInterval)
-	return s
+}
+
+// NewStagedSessionIDHeader constructs a SessionIDHeader with an isolated
+// bindingCore whose eviction loop starts when the returned CommitFunc executes.
+func NewStagedSessionIDHeader(config SessionIDConfig, profileName string, pluginKey plugin.StateKey, handle plugin.Handle) (*SessionIDHeader, plugin.CommitFunc) {
+	core := newBindingCore(
+		handleContext(handle),
+		durationFromSeconds(config.EvictionTTLSeconds),
+		durationFromSeconds(config.EvictionSweepSeconds),
+	)
+	next := &SessionIDHeader{
+		bindingCore: core,
+		sources:     slices.Clone(config.Sources),
+		profileName: profileName,
+		pluginKey:   pluginKey,
+	}
+	return next, core.startEviction
+}
+
+// Reload updates sources and eviction parameters while preserving bindings when
+// profileName is unchanged, or allocates a fresh bindingCore when profileName changes.
+func (s *SessionIDHeader) Reload(config SessionIDConfig, profileName string, handle plugin.Handle) (*SessionIDHeader, plugin.CommitFunc) {
+	if s == nil || s.bindingCore == nil || s.profileName != profileName {
+		var key plugin.StateKey
+		if s != nil {
+			key = s.pluginKey
+		}
+		return NewStagedSessionIDHeader(config, profileName, key, handle)
+	}
+	ttl := durationFromSeconds(config.EvictionTTLSeconds)
+	sweepInterval := durationFromSeconds(config.EvictionSweepSeconds)
+	core := s.bindingCore
+	next := &SessionIDHeader{
+		bindingCore: core,
+		sources:     slices.Clone(config.Sources),
+		profileName: profileName,
+		pluginKey:   s.pluginKey,
+	}
+	return next, func() {
+		core.reconfigure(ttl, sweepInterval)
+		core.startEviction()
+	}
 }
 
 // binding is the pod a session is pinned to, and when that pin was last used.
@@ -285,7 +384,7 @@ func (s *SessionIDHeader) Choose(ctx context.Context, request *scheduling.Infere
 	}
 
 	if podName != "" {
-		s.pluginState.Write(request.RequestID, s.pluginKey, &boundPodPresence{podName: podName, present: target != nil})
+		s.state().Write(request.RequestID, s.pluginKey, &boundPodPresence{podName: podName, present: target != nil})
 	}
 
 	if target == nil {
@@ -348,7 +447,7 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 	// this request's own Choose call. A missing record (e.g. a concurrent
 	// first-bind race) is not treated as absence, and neither is a record about
 	// a pod a concurrent request has already migrated the session away from.
-	present, err := plugin.ReadPluginStateKey[*boundPodPresence](s.pluginState, request.RequestID, s.pluginKey)
+	present, err := plugin.ReadPluginStateKey[*boundPodPresence](s.state(), request.RequestID, s.pluginKey)
 	if err != nil || present == nil || present.present || present.podName != existing.podName {
 		return
 	}
@@ -387,40 +486,52 @@ func (s *SessionIDHeader) ResponseHeader(context.Context, *scheduling.InferenceR
 }
 
 // expired reports whether a binding last used at lastSeen has outlived the TTL.
-func (s *SessionIDHeader) expired(lastSeen, now time.Time) bool {
-	return s.ttl > 0 && now.Sub(lastSeen) > s.ttl
+func (c *bindingCore) expired(lastSeen, now time.Time) bool {
+	ttl := time.Duration(c.ttlNanos.Load())
+	return ttl > 0 && now.Sub(lastSeen) > ttl
 }
 
-// runEviction drops bindings unused for longer than the TTL until ctx is cancelled.
-func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duration) {
+// runEviction drops bindings unused for longer than the TTL until c.ctx is cancelled.
+func (c *bindingCore) runEviction() {
+	interval := time.Duration(c.sweepIntervalNanos.Load())
+	if interval <= 0 {
+		return
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-c.ctx.Done():
 			return
+		case <-c.reconfigCh:
+			if next := time.Duration(c.sweepIntervalNanos.Load()); next > 0 {
+				ticker.Reset(next)
+			}
 		case <-ticker.C:
-			now := time.Now()
-			s.bindings.Range(func(key, value any) bool {
-				b, ok := value.(binding)
-				if !ok {
-					s.mu.Lock()
-					s.bindings.CompareAndDelete(key, value)
-					s.mu.Unlock()
-					return true
-				}
-				if !s.expired(b.lastSeen, now) {
-					return true
-				}
-				// Re-check under the lock: a concurrent preRequest may have
-				// refreshed this binding since Range snapshotted it, in which
-				// case CompareAndDelete correctly declines to remove it.
-				s.mu.Lock()
-				s.bindings.CompareAndDelete(key, value)
-				s.mu.Unlock()
-				return true
-			})
+			c.sweep(time.Now())
 		}
 	}
+}
+
+func (c *bindingCore) sweep(now time.Time) {
+	c.bindings.Range(func(key, value any) bool {
+		b, ok := value.(binding)
+		if !ok {
+			c.mu.Lock()
+			c.bindings.CompareAndDelete(key, value)
+			c.mu.Unlock()
+			return true
+		}
+		if !c.expired(b.lastSeen, now) {
+			return true
+		}
+		// Re-check under the lock: a concurrent preRequest may have
+		// refreshed this binding since Range snapshotted it, in which
+		// case CompareAndDelete correctly declines to remove it.
+		c.mu.Lock()
+		c.bindings.CompareAndDelete(key, value)
+		c.mu.Unlock()
+		return true
+	})
 }

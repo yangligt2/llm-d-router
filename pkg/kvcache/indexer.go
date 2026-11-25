@@ -117,6 +117,30 @@ func (k *Indexer) SetCacheFormats(formats *kvblock.CacheFormatCatalog) {
 	k.cacheFormats = formats
 }
 
+// WithBackendConfigs returns a shallow copy of k sharing tokenProcessor,
+// kvBlockIndex, keyWalker, cacheFormats, and recordHits with updated device
+// tier scoring derived from backends.
+func (k *Indexer) WithBackendConfigs(backends []*KVCacheBackendConfig) *Indexer {
+	if k == nil {
+		return nil
+	}
+	var nextCfg *Config
+	if k.config != nil {
+		cp := *k.config
+		cp.BackendConfigs = backends
+		nextCfg = &cp
+	}
+	return &Indexer{
+		config:         nextCfg,
+		tokenProcessor: k.tokenProcessor,
+		kvBlockIndex:   k.kvBlockIndex,
+		keyWalker:      k.keyWalker,
+		tierScoring:    tierScoringFromBackends(backends),
+		cacheFormats:   k.cacheFormats,
+		recordHits:     k.recordHits,
+	}
+}
+
 // CacheFormat returns the learned pod format, or the canonical plain format.
 func (k *Indexer) CacheFormat(podID string) kvblock.CacheFormat {
 	if format, ok := k.cacheFormats.Get(podID); ok && format.Bigram {

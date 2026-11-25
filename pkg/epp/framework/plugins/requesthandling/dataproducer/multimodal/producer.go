@@ -76,6 +76,7 @@ var (
 	_ fwkdl.EndpointExtractor     = &Producer{}
 	_ fwkdl.Registrant            = &Producer{}
 	_ plugin.ConsumerPlugin       = &Producer{}
+	_ plugin.Reloadable           = &Producer{}
 	_ plugin.StateDumper          = &Producer{}
 )
 
@@ -112,21 +113,33 @@ func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (pl
 		}
 	}
 
-	return New(handle.Context(), name, &parameters, handle.PodList)
+	ctx := context.Background()
+	var podList func() []k8stypes.NamespacedName
+	if handle != nil {
+		if handle.Context() != nil {
+			ctx = handle.Context()
+		}
+		podList = handle.PodList
+	}
+	return New(ctx, name, &parameters, podList)
 }
 
-// Producer tracks multimodal content hashes and the pods that likely hold their
-// encoder-cache entries. Each pod has its own capacity and request references,
-// so allocation and eviction are scoped per endpoint rather than global.
-type Producer struct {
-	typedName   plugin.TypedName
-	dk          plugin.DataKey
+type encoderCacheCore struct {
 	caches      map[string]*podCache
 	cacheSize   int
 	useItemSize bool
 	pluginState *plugin.PluginState
 	podList     func() []k8stypes.NamespacedName
 	mutex       sync.RWMutex
+}
+
+// Producer tracks multimodal content hashes and the pods that likely hold their
+// encoder-cache entries. Each pod has its own capacity and request references,
+// so allocation and eviction are scoped per endpoint rather than global.
+type Producer struct {
+	typedName plugin.TypedName
+	dk        plugin.DataKey
+	*encoderCacheCore
 }
 
 type requestState struct {
@@ -140,8 +153,7 @@ func (s *requestState) Clone() plugin.StateData {
 	return &requestState{items: attrmm.CloneMatchItems(s.items)}
 }
 
-// New creates a Producer.
-func New(ctx context.Context, name string, params *Parameters, podList func() []k8stypes.NamespacedName) (*Producer, error) {
+func resolveCacheConfig(params *Parameters) (int, bool, error) {
 	cacheSizeMB := 0
 	cacheSizeEmbeddings := 0
 	if params != nil {
@@ -149,29 +161,72 @@ func New(ctx context.Context, name string, params *Parameters, podList func() []
 		cacheSizeEmbeddings = params.CacheSizeInEmbeddingsPerServer
 	}
 	if cacheSizeMB > 0 && cacheSizeEmbeddings > 0 {
-		return nil, errors.New("cacheSizeInMBPerServer and cacheSizeInEmbeddingsPerServer cannot both be set")
+		return 0, false, errors.New("cacheSizeInMBPerServer and cacheSizeInEmbeddingsPerServer cannot both be set")
 	}
-	cacheSize := cacheSizeEmbeddings
 	useItemSize := cacheSizeEmbeddings > 0
+	cacheSize := cacheSizeEmbeddings
 	if !useItemSize {
 		cacheSize = lruCapacityFromCacheSizeMB(cacheSizeMB)
+	}
+	return cacheSize, useItemSize, nil
+}
+
+// New creates a Producer.
+func New(ctx context.Context, name string, params *Parameters, podList func() []k8stypes.NamespacedName) (*Producer, error) {
+	cacheSize, useItemSize, err := resolveCacheConfig(params)
+	if err != nil {
+		return nil, err
 	}
 
 	registerEncoderCacheMetrics()
 
 	p := &Producer{
-		typedName:   plugin.TypedName{Type: ProducerType, Name: name},
-		dk:          attrmm.EncoderCacheMatchInfoKey.WithNonEmptyProducerName(name),
-		caches:      make(map[string]*podCache),
-		cacheSize:   cacheSize,
-		useItemSize: useItemSize,
-		pluginState: plugin.NewPluginState(ctx),
-		podList:     podList,
+		typedName: plugin.TypedName{Type: ProducerType, Name: name},
+		dk:        attrmm.EncoderCacheMatchInfoKey.WithNonEmptyProducerName(name),
+		encoderCacheCore: &encoderCacheCore{
+			caches:      make(map[string]*podCache),
+			cacheSize:   cacheSize,
+			useItemSize: useItemSize,
+			pluginState: plugin.NewPluginState(ctx),
+			podList:     podList,
+		},
 	}
 	if podList != nil {
 		go p.cleanupLoop(ctx)
 	}
 	return p, nil
+}
+
+// Reload validates updated parameters and preserves per-endpoint encoder caches
+// when the cache unit geometry is unchanged.
+func (p *Producer) Reload(rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	parameters := Parameters{}
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&parameters); err != nil {
+			return nil, nil, fmt.Errorf("failed to parse the parameters of the '%s' plugin - %w", ProducerType, err)
+		}
+	}
+	newCacheSize, newUseItemSize, err := resolveCacheConfig(&parameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	if newUseItemSize != p.useItemSize {
+		return nil, nil, plugin.ErrReloadFallbackToFactory
+	}
+	next := &Producer{
+		typedName:        p.typedName,
+		dk:               p.dk,
+		encoderCacheCore: p.encoderCacheCore,
+	}
+	core := p.encoderCacheCore
+	return next, func() {
+		core.mutex.Lock()
+		defer core.mutex.Unlock()
+		core.cacheSize = newCacheSize
+		for _, c := range core.caches {
+			c.resize(newCacheSize)
+		}
+	}, nil
 }
 
 // getOrCreatePodCache returns the encoder cache for the given pod, creating one if absent.

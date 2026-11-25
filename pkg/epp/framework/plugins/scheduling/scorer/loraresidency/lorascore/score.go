@@ -242,6 +242,28 @@ func (d *Demand) Shares(adapters []string, t time.Time) map[string]float64 {
 	return out
 }
 
+// SetHalfLife updates the exponential decay half-life, folding prior decay up
+// to time t so adapter rate estimates remain continuous.
+func (d *Demand) SetHalfLife(halfLife time.Duration, t time.Time) {
+	if halfLife <= 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for a, e := range d.adapter {
+		r := d.decayed(e, t)
+		if r < pruneBelow {
+			delete(d.adapter, a)
+			continue
+		}
+		e.rate = r
+		if t.After(e.last) {
+			e.last = t
+		}
+	}
+	d.tau = halfLife.Seconds() / math.Ln2
+}
+
 func (d *Demand) decayed(e *demand, t time.Time) float64 {
 	if e == nil {
 		return 0

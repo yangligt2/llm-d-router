@@ -327,16 +327,15 @@ func TestSessionIDHeader_Expired(t *testing.T) {
 }
 
 func TestSessionIDHeader_RunEvictionDropsExpiredBinding(t *testing.T) {
-	s := newTestSessionIDHeader(t, nil)
-	s.ttl = 10 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	s := &SessionIDHeader{bindingCore: newBindingCore(ctx, 10*time.Millisecond, 5*time.Millisecond)}
 
 	s.bindings.Store("s1", binding{podName: podKey("pod-a"), lastSeen: time.Now().Add(-time.Hour)})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		s.runEviction(ctx, 5*time.Millisecond)
+		s.runEviction()
 		close(done)
 	}()
 
@@ -354,11 +353,12 @@ func TestSessionIDHeader_RunEvictionDropsExpiredBinding(t *testing.T) {
 }
 
 func TestSessionIDHeader_RunEvictionSparesRefreshedBinding(t *testing.T) {
-	s := newTestSessionIDHeader(t, nil)
 	// TTL comfortably longer than this test's sleeps, so the refreshed binding
 	// stays genuinely unexpired for the rest of the run and only the stale
 	// snapshot could ever be a candidate for eviction.
-	s.ttl = 10 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &SessionIDHeader{bindingCore: newBindingCore(ctx, 10*time.Second, time.Millisecond)}
 
 	// A binding old enough that the sweeper will select it for eviction.
 	stale := binding{podName: podKey("pod-a"), lastSeen: time.Now().Add(-time.Hour)}
@@ -370,11 +370,9 @@ func TestSessionIDHeader_RunEvictionSparesRefreshedBinding(t *testing.T) {
 	// for: on release the sweeper's compare must fail against the new value.
 	s.mu.Lock()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		s.runEviction(ctx, time.Millisecond)
+		s.runEviction()
 		close(done)
 	}()
 

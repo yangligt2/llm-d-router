@@ -45,7 +45,7 @@ func (r revisionDecision) Clone() fwkplugin.StateData {
 // scheduling profiles observe the endpoint set.
 func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	requestedRevision := c.requestedRevision(request)
-	if !c.config.RevisionGating.Active() {
+	if !c.active {
 		if requestedRevision == "" {
 			return endpoints
 		}
@@ -210,7 +210,7 @@ var _ fwkdl.CoordinationConsumer = (*Screener)(nil)
 // RequiresCoordination reports whether revision decisions go through the
 // syncer's GetOrSet once Pods from more than one revision are observed.
 func (c *Screener) RequiresCoordination() bool {
-	return c.config.RevisionGating.Active() && c.config.RevisionGating.coordinationEnabled()
+	return c.active && c.config.RevisionGating.coordinationEnabled()
 }
 
 func (c *Screener) crossReplicaSyncer() fwkdl.CrossReplicaSyncer {

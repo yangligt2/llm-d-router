@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
@@ -65,44 +66,165 @@ var (
 	_ fwkrh.ResponseBodyProcessor  = &Producer{}
 	_ fwkrh.RequestAbandoned       = &Producer{}
 	_ fwkplugin.ConsumerPlugin     = &Producer{}
+	_ fwkplugin.Reloadable         = &Producer{}
 )
+
+type sessionCore struct {
+	ctx           context.Context
+	registry      SessionStateRegistry
+	mu            sync.Mutex
+	evictionTTL   time.Duration
+	sweepInterval time.Duration
+	reconfigCh    chan struct{}
+	running       bool
+}
+
+func (c *sessionCore) config() (time.Duration, time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.evictionTTL, c.sweepInterval
+}
+
+func (c *sessionCore) runEviction() {
+	var (
+		ticker      *time.Ticker
+		tickCh      <-chan time.Time
+		activeSweep time.Duration
+	)
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+			tickCh = nil
+			activeSweep = 0
+		}
+	}
+	defer stopTicker()
+
+	reconfigure := func() {
+		ttl, sweep := c.config()
+		if ttl <= 0 || sweep <= 0 {
+			stopTicker()
+			return
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(sweep)
+			tickCh = ticker.C
+			activeSweep = sweep
+		} else if sweep != activeSweep {
+			ticker.Reset(sweep)
+			activeSweep = sweep
+		}
+	}
+
+	reconfigure()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.reconfigCh:
+			reconfigure()
+		case now := <-tickCh:
+			ttl, _ := c.config()
+			if ttl > 0 {
+				c.registry.EvictIdle(now, ttl)
+			}
+		}
+	}
+}
 
 // Producer tracks session history within one EPP instance.
 type Producer struct {
 	typedName fwkplugin.TypedName
 	dk        fwkplugin.DataKey
-
-	registry SessionStateRegistry
-
-	evictionTTL           time.Duration
-	evictionSweepInterval time.Duration
+	core      *sessionCore
 }
 
-// Factory builds a session-state producer.
-func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+func decodeAndValidateParameters(name string, rawParameters *json.Decoder) (time.Duration, time.Duration, error) {
 	params := Parameters{
 		EvictionTTLSeconds:   defaultEvictionTTL.Seconds(),
 		EvictionSweepSeconds: defaultEvictionSweepInterval.Seconds(),
 	}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
-			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", SessionStateProducerType, name, err)
+			return 0, 0, fmt.Errorf("invalid config for %s plugin %q: %w", SessionStateProducerType, name, err)
 		}
 	}
 	if err := params.validate(); err != nil {
-		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
+		return 0, 0, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
 	}
+	evictionTTL := time.Duration(params.EvictionTTLSeconds * float64(time.Second))
+	sweepInterval := time.Duration(params.EvictionSweepSeconds * float64(time.Second))
+	return evictionTTL, sweepInterval, nil
+}
 
-	p := &Producer{
-		typedName:             fwkplugin.TypedName{Type: SessionStateProducerType, Name: name},
-		dk:                    SessionStateDataKey.WithNonEmptyProducerName(name),
-		evictionTTL:           time.Duration(params.EvictionTTLSeconds * float64(time.Second)),
-		evictionSweepInterval: time.Duration(params.EvictionSweepSeconds * float64(time.Second)),
+// Factory builds a session-state producer.
+func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	evictionTTL, sweepInterval, err := decodeAndValidateParameters(name, rawParameters)
+	if err != nil {
+		return nil, err
 	}
-	if handle != nil && p.evictionTTL > 0 {
-		go p.runEviction(handle.Context())
+	var ctx context.Context
+	if handle != nil {
+		ctx = handle.Context()
 	}
-	return p, nil
+	core := &sessionCore{
+		ctx:           ctx,
+		evictionTTL:   evictionTTL,
+		sweepInterval: sweepInterval,
+		reconfigCh:    make(chan struct{}, 1),
+	}
+	if ctx != nil && evictionTTL > 0 {
+		core.running = true
+		go core.runEviction()
+	}
+	return &Producer{
+		typedName: fwkplugin.TypedName{Type: SessionStateProducerType, Name: name},
+		dk:        SessionStateDataKey.WithNonEmptyProducerName(name),
+		core:      core,
+	}, nil
+}
+
+// Reload validates updated eviction parameters and shares the existing session
+// registry and sweeper goroutine across configuration generations.
+func (p *Producer) Reload(rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	newTTL, newSweep, err := decodeAndValidateParameters(p.typedName.Name, rawParameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	var reloadCtx context.Context
+	if handle != nil {
+		reloadCtx = handle.Context()
+	}
+	core := p.core
+	next := &Producer{
+		typedName: p.typedName,
+		dk:        p.dk,
+		core:      core,
+	}
+	return next, func() {
+		core.mu.Lock()
+		if core.ctx == nil && reloadCtx != nil {
+			core.ctx = reloadCtx
+		}
+		core.evictionTTL = newTTL
+		core.sweepInterval = newSweep
+		if newTTL > 0 && !core.running && core.ctx != nil {
+			core.running = true
+			core.mu.Unlock()
+			go core.runEviction()
+			return
+		}
+		running := core.running
+		core.mu.Unlock()
+
+		if running {
+			select {
+			case core.reconfigCh <- struct{}{}:
+			default:
+			}
+		}
+	}, nil
 }
 
 // TypedName returns the type and name of the plugin.
@@ -133,7 +255,7 @@ func (p *Producer) RequestHeader(_ context.Context, request *fwksched.InferenceR
 	if !ok {
 		return nil
 	}
-	obs := p.registry.observe(identity, request.RequestID)
+	obs := p.core.registry.observe(identity, request.RequestID)
 	request.PutAttribute(p.dk, &fwksched.DynamicRequestAttribute{Get: func() any { return obs.state() }})
 	return nil
 }
@@ -149,7 +271,7 @@ func (p *Producer) RequestAbandoned(_ context.Context, request *fwksched.Inferen
 	if request == nil {
 		return
 	}
-	p.registry.ReleasePending(request.RequestID)
+	p.core.registry.ReleasePending(request.RequestID)
 }
 
 // PreRequest records one dispatched turn. A request counts once even when
@@ -160,7 +282,7 @@ func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequ
 		return nil
 	}
 
-	p.registry.RecordDispatch(identity, request.RequestID)
+	p.core.registry.RecordDispatch(identity, request.RequestID)
 	return nil
 }
 
@@ -184,7 +306,7 @@ func (p *Producer) ResponseBody(
 	if details := response.Usage.PromptTokenDetails; details != nil {
 		cachedTokens = int64(details.CachedTokens)
 	}
-	p.registry.RecordResponse(
+	p.core.registry.RecordResponse(
 		identity,
 		response.TerminationCause == fwkrh.TerminationCauseNatural,
 		TurnUsage{
@@ -201,21 +323,4 @@ func readAgentIdentity(request *fwksched.InferenceRequest) (string, bool) {
 	}
 	identity, ok := fwksched.ReadRequestAttribute[string](request, agentidentity.AgentIdentityKey)
 	return identity, ok && identity != ""
-}
-
-func (p *Producer) runEviction(ctx context.Context) {
-	ticker := time.NewTicker(p.evictionSweepInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			p.evictIdle(time.Now())
-		}
-	}
-}
-
-func (p *Producer) evictIdle(now time.Time) {
-	p.registry.EvictIdle(now, p.evictionTTL)
 }

@@ -138,20 +138,25 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		return nil, err
 	}
 
+	core := &inflightCore{
+		requestTracker:    newConcurrencyTracker(),
+		tokenTracker:      newConcurrencyTracker(),
+		PluginState:       fwkplugin.NewPluginState(ctx),
+		watch:             newPrefillWatch(prefillPending.WithLabelValues(name)),
+		kvEventsSourceRef: cfg.KVEventsSourceRef,
+		boundSource:       source,
+	}
 	p := &InFlightLoadProducer{
+		inflightCore:              core,
 		typedName:                 fwkplugin.TypedName{Type: InFlightLoadProducerType, Name: name},
-		requestTracker:            newConcurrencyTracker(),
-		tokenTracker:              newConcurrencyTracker(),
-		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
+		tokenEstimator:            newSimpleTokenEstimatorWithStats(cfg.MaxEstimatedOutputTokens, &core.unknownStats),
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
-		PluginState:               fwkplugin.NewPluginState(ctx),
 		prefillFromKVEvents:       source != nil,
-		watch:                     newPrefillWatch(prefillPending.WithLabelValues(name)),
 	}
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p); err != nil {
@@ -161,24 +166,89 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	return p, nil
 }
 
+// Reload updates request-scoped estimation and prefix-discount parameters while
+// retaining live in-flight counters, pending KV-event watches, and learned output statistics.
+func (p *InFlightLoadProducer) Reload(decoder *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	parsed, err := ConfigParser(decoder, handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg := parsed.(Config)
+
+	if cfg.MaxEstimatedOutputTokens != nil && *cfg.MaxEstimatedOutputTokens < 0 {
+		return nil, nil, fmt.Errorf("maxEstimatedOutputTokens must be non-negative, got %v", *cfg.MaxEstimatedOutputTokens)
+	}
+
+	syncCrossReplicaState := true
+	if cfg.SyncCrossReplicaState != nil {
+		syncCrossReplicaState = *cfg.SyncCrossReplicaState
+	}
+	if syncCrossReplicaState != p.syncCrossReplicaState {
+		return nil, nil, fwkplugin.ErrReloadFallbackToFactory
+	}
+
+	if cfg.KVEventsSourceRef != p.kvEventsSourceRef {
+		return nil, nil, fwkplugin.ErrReloadFallbackToFactory
+	}
+	if cfg.KVEventsSourceRef != "" {
+		if handle == nil {
+			return nil, nil, errors.New("handle is nil")
+		}
+		resolved, ok := handle.Plugin(cfg.KVEventsSourceRef).(*srckvevents.Source)
+		if !ok || resolved != p.boundSource {
+			return nil, nil, fwkplugin.ErrReloadFallbackToFactory
+		}
+	}
+
+	if handle != nil && handle.Metrics() != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	next := &InFlightLoadProducer{
+		inflightCore:              p.inflightCore,
+		typedName:                 p.typedName,
+		tokenEstimator:            newSimpleTokenEstimatorWithStats(cfg.MaxEstimatedOutputTokens, &p.unknownStats),
+		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
+		dk:                        p.dk,
+		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
+		uncachedRequestTokensDk:   p.uncachedRequestTokensDk,
+		uncachedRequestTokensSlot: p.uncachedRequestTokensSlot,
+		syncCrossReplicaState:     syncCrossReplicaState,
+		prefillFromKVEvents:       p.boundSource != nil,
+	}
+	return next, nil, nil
+}
+
 var (
-	_ fwkrh.PreRequest                  = &InFlightLoadProducer{}
-	_ fwkrh.ResponseBodyProcessor       = &InFlightLoadProducer{}
-	_ fwkrh.DataProducer                = &InFlightLoadProducer{}
+	_ fwkrh.PreRequest                  = (*InFlightLoadProducer)(nil)
+	_ fwkrh.ResponseBodyProcessor       = (*InFlightLoadProducer)(nil)
+	_ fwkrh.DataProducer                = (*InFlightLoadProducer)(nil)
 	_ datalayer.EndpointExtractor       = (*InFlightLoadProducer)(nil)
-	_ datalayer.Registrant              = &InFlightLoadProducer{}
+	_ datalayer.Registrant              = (*InFlightLoadProducer)(nil)
 	_ datalayer.CrossReplicaContributor = (*InFlightLoadProducer)(nil)
-	_ fwkplugin.ConsumerPlugin          = &InFlightLoadProducer{}
-	_ fwkplugin.StateDumper             = &InFlightLoadProducer{}
+	_ fwkplugin.ConsumerPlugin          = (*InFlightLoadProducer)(nil)
+	_ fwkplugin.StateDumper             = (*InFlightLoadProducer)(nil)
+	_ fwkplugin.Reloadable              = (*InFlightLoadProducer)(nil)
 )
 
+type inflightCore struct {
+	requestTracker      *concurrencyTracker
+	tokenTracker        *concurrencyTracker
+	PluginState         *fwkplugin.PluginState
+	registeredEndpoints sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
+	watch               *prefillWatch
+	kvEventsSourceRef   string
+	boundSource         *srckvevents.Source
+	unknownStats        unknownOutputStats
+}
+
 type InFlightLoadProducer struct {
+	*inflightCore
 	typedName                fwkplugin.TypedName
-	requestTracker           *concurrencyTracker
-	tokenTracker             *concurrencyTracker
 	tokenEstimator           TokenEstimator
 	addEstimatedOutputTokens bool
-	PluginState              *fwkplugin.PluginState
 	dk                       fwkplugin.DataKey
 	prefixMatchInfoDK        fwkplugin.DataKey
 	uncachedRequestTokensDk  fwkplugin.DataKey
@@ -187,13 +257,11 @@ type InFlightLoadProducer struct {
 	// scorer tries to read it.
 	uncachedRequestTokensSlot *datalayer.Slot[*attrconcurrency.UncachedRequestTokens]
 	syncCrossReplicaState     bool
-	registeredEndpoints       sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
 	// outlenBucketMissingWarn gates a single warning when AddEstimatedOutputTokens is
 	// enabled but no outlen-bucket attribute is present on requests (the outlen-bucket
 	// plugin is not configured or is ordered after this producer).
 	outlenBucketMissingWarn sync.Once
 	prefillFromKVEvents     bool
-	watch                   *prefillWatch
 }
 
 // addedTokensEntry tracks a request's contribution to the global token and
@@ -293,12 +361,12 @@ func (p *InFlightLoadProducer) DumpState() (json.RawMessage, error) {
 
 func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 	requestCounts := map[string]int64{}
-	if p.requestTracker != nil {
+	if p.inflightCore != nil && p.requestTracker != nil {
 		requestCounts = p.requestTracker.snapshot()
 	}
 
 	tokenCounts := map[string]int64{}
-	if p.tokenTracker != nil {
+	if p.inflightCore != nil && p.tokenTracker != nil {
 		tokenCounts = p.tokenTracker.snapshot()
 	}
 
@@ -641,7 +709,7 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// off. It is the fallback completion signal; with KVEventsSourceRef
 	// the engine's store events usually report completion before it.
 	if resp.StartOfStream {
-		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte)
+		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte, !p.addEstimatedOutputTokens)
 	}
 
 	// Full cleanup on completion vs. lifetime extension on an intermediate chunk.

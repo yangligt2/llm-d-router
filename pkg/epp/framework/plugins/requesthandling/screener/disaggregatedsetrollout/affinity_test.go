@@ -667,7 +667,7 @@ func TestScreenerPrefixAffinityCoverageLossAndRecovery(t *testing.T) {
 	}
 
 	// a1 loses prefill coverage.
-	handler := &podNotificationHandler{screener: screener}
+	handler := &podNotificationHandler{core: screener.rolloutCore}
 	if err := handler.Extract(t.Context(), podEvent(t, notReadyPod("a1-prefill", "a1", "prefill"), fwkdl.EventAddOrUpdate)); err != nil {
 		t.Fatal(err)
 	}

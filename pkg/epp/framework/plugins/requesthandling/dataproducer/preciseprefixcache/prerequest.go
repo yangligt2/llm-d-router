@@ -329,28 +329,27 @@ func (p *Producer) recordMMPrediction(ctx context.Context, request *scheduling.I
 		mm.MatchTokens, mmPromptTokens)
 }
 
-// buildSpeculativeCache constructs the TTL cache used to evict speculative
-// index entries, and the leases that let requests share a row. Returns
-// (nil, nil, 0, nil) when speculative indexing is disabled. The cache and its
-// background goroutine are bound to ctx.
-func buildSpeculativeCache(ctx context.Context, config PluginConfig,
-	index kvblock.Index,
-) (*ttlcache.Cache[string, *speculativeEntries], *speculativeLeases, time.Duration, error) {
+func parseSpeculativeTTL(config PluginConfig) (time.Duration, error) {
 	if !config.SpeculativeIndexing {
-		return nil, nil, 0, nil
+		return 0, nil
 	}
-
 	ttl := defaultSpeculativeTTL
 	if config.SpeculativeTTL != "" {
 		parsed, err := time.ParseDuration(config.SpeculativeTTL)
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("invalid speculativeTTL %q: %w", config.SpeculativeTTL, err)
+			return 0, fmt.Errorf("invalid speculativeTTL %q: %w", config.SpeculativeTTL, err)
 		}
 		if parsed > 0 {
 			ttl = parsed
 		}
 	}
+	return ttl, nil
+}
 
+func newUnstartedSpeculativeCache(ctx context.Context, ttl time.Duration, index kvblock.Index) (*ttlcache.Cache[string, *speculativeEntries], *speculativeLeases) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cache := ttlcache.New[string, *speculativeEntries](
 		ttlcache.WithTTL[string, *speculativeEntries](ttl),
 	)
@@ -363,12 +362,36 @@ func buildSpeculativeCache(ctx context.Context, config PluginConfig,
 		}
 		leases.release(ctx, item.Key(), item.Value())
 	})
+	return cache, leases
+}
+
+func startSpeculativeCache(ctx context.Context, cache *ttlcache.Cache[string, *speculativeEntries]) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	go cache.Start()
 	go func() {
 		<-ctx.Done()
 		cache.Stop()
 	}()
+}
 
+// buildSpeculativeCache constructs the TTL cache used to evict speculative
+// index entries, and the leases that let requests share a row. Returns
+// (nil, nil, 0, nil) when speculative indexing is disabled. The cache and its
+// background goroutine are bound to ctx.
+func buildSpeculativeCache(ctx context.Context, config PluginConfig,
+	index kvblock.Index,
+) (*ttlcache.Cache[string, *speculativeEntries], *speculativeLeases, time.Duration, error) {
+	if !config.SpeculativeIndexing {
+		return nil, nil, 0, nil
+	}
+	ttl, err := parseSpeculativeTTL(config)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	cache, leases := newUnstartedSpeculativeCache(ctx, ttl, index)
+	startSpeculativeCache(ctx, cache)
 	return cache, leases, ttl, nil
 }
 

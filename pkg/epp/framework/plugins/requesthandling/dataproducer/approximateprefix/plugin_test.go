@@ -1382,7 +1382,7 @@ func TestDumpState(t *testing.T) {
 	idx.Add([]blockHash{1001, 1002, 1003}, podA)
 	idx.Add([]blockHash{2001, 2002}, podB)
 
-	p := &dataProducer{indexerInst: idx}
+	p := &dataProducer{approxCore: &approxCore{indexerInst: idx}}
 	payload, err := p.DumpState()
 	assert.NoError(t, err)
 	// Block hashes are derived from prompt content and must never reach the dump.
@@ -1412,7 +1412,7 @@ func TestDumpStateCapsPods(t *testing.T) {
 		idx.Add(hashes, pod)
 	}
 
-	p := &dataProducer{indexerInst: idx}
+	p := &dataProducer{approxCore: &approxCore{indexerInst: idx}}
 	payload, err := p.DumpState()
 	assert.NoError(t, err)
 
@@ -1440,7 +1440,7 @@ func TestDumpStateEmpty(t *testing.T) {
 	assert.Equal(t, maxDebugDumpPods, got.MaxPods)
 
 	// A live indexer with nothing tracked yet reports zero pods.
-	p.indexerInst = newIndexer(context.Background(), 100, "test-name", "test-type")
+	p.approxCore = &approxCore{indexerInst: newIndexer(context.Background(), 100, "test-name", "test-type")}
 	payload, err = p.DumpState()
 	assert.NoError(t, err)
 

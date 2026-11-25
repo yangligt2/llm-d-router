@@ -99,6 +99,7 @@ var _ fwkdl.CrossReplicaSyncer = (*P2PSyncer)(nil)
 var _ fwkdl.CoordinationChecker = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*P2PSyncer)(nil)
 var _ fwkdl.PeerConsumer = (*P2PSyncer)(nil)
+var _ fwkplugin.Reloadable = (*P2PSyncer)(nil)
 
 type p2pConfig struct {
 	Port            string `json:"port"`
@@ -111,13 +112,13 @@ type p2pConfig struct {
 // to every discovered peer on a stream of its own per peer. Received peer
 // values update the peer aggregate used by Get on arrival.
 type P2PSyncer struct {
-	typedName       fwkplugin.TypedName
-	replicaID       string
-	podName         string
-	listenAddress   string
-	port            string
-	stateTTL        time.Duration
-	refreshInterval time.Duration
+	typedName            fwkplugin.TypedName
+	replicaID            string
+	podName              string
+	listenAddress        string
+	port                 string
+	stateTTLNanos        atomic.Int64
+	refreshIntervalNanos atomic.Int64
 
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -243,30 +244,38 @@ func parseDuration(name, raw string, defaultValue time.Duration) (time.Duration,
 	return d, nil
 }
 
-func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+func parseP2PConfig(params *json.Decoder) (string, time.Duration, time.Duration, error) {
 	var cfg p2pConfig
 	if params != nil {
 		params.DisallowUnknownFields()
 		if err := params.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("p2p-syncer: invalid parameters: %w", err)
+			return "", 0, 0, fmt.Errorf("p2p-syncer: invalid parameters: %w", err)
 		}
 	}
 	if cfg.Port == "" {
-		return nil, errors.New("p2p-syncer: 'port' parameter is required")
+		return "", 0, 0, errors.New("p2p-syncer: 'port' parameter is required")
 	}
 	if port, err := strconv.Atoi(cfg.Port); err != nil || port < 1 || port > 65535 {
-		return nil, fmt.Errorf("p2p-syncer: port must be in the range 1 through 65535, got %q", cfg.Port)
+		return "", 0, 0, fmt.Errorf("p2p-syncer: port must be in the range 1 through 65535, got %q", cfg.Port)
 	}
 	stateTTL, err := parseDuration("stateTTL", cfg.StateTTL, crossreplica.DefaultStateTTL)
 	if err != nil {
-		return nil, err
+		return "", 0, 0, err
 	}
 	refreshInterval, err := parseDuration("refreshInterval", cfg.RefreshInterval, defaultRefreshInterval)
 	if err != nil {
-		return nil, err
+		return "", 0, 0, err
 	}
 	if refreshInterval >= stateTTL {
-		return nil, fmt.Errorf("p2p-syncer: refreshInterval %s must be shorter than stateTTL %s", refreshInterval, stateTTL)
+		return "", 0, 0, fmt.Errorf("p2p-syncer: refreshInterval %s must be shorter than stateTTL %s", refreshInterval, stateTTL)
+	}
+	return cfg.Port, stateTTL, refreshInterval, nil
+}
+
+func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	port, stateTTL, refreshInterval, err := parseP2PConfig(params)
+	if err != nil {
+		return nil, err
 	}
 	ctx := context.Background()
 	if handle != nil && handle.Context() != nil {
@@ -276,7 +285,37 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if podName == "" {
 		podName = "unknown"
 	}
-	return newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval), nil
+	return newP2PSyncer(ctx, name, podName, ":"+port, port, stateTTL, refreshInterval), nil
+}
+
+// Reload updates stateTTL and refreshInterval in place while retaining the bound
+// TCP listener, gRPC server, peer links, and replicated cache when port is unchanged.
+func (s *P2PSyncer) Reload(params *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	port, stateTTL, refreshInterval, err := parseP2PConfig(params)
+	if err != nil {
+		return nil, nil, err
+	}
+	if port != s.port {
+		return nil, nil, fwkplugin.ErrReloadFallbackToFactory
+	}
+	return s, func() {
+		s.stateTTLNanos.Store(int64(stateTTL))
+		s.refreshIntervalNanos.Store(int64(refreshInterval))
+	}, nil
+}
+
+// Close releases the listener and peer links when the syncer's lifecycle ends.
+func (s *P2PSyncer) Close() error {
+	s.close()
+	return nil
+}
+
+func (s *P2PSyncer) stateTTL() time.Duration {
+	return time.Duration(s.stateTTLNanos.Load())
+}
+
+func (s *P2PSyncer) refreshInterval() time.Duration {
+	return time.Duration(s.refreshIntervalNanos.Load())
 }
 
 // newP2PSyncer returns a syncer that listens on listenAddress once Start is
@@ -286,27 +325,27 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string, stateTTL, refreshInterval time.Duration) *P2PSyncer {
 	ctx, stop := context.WithCancel(ctx)
 	s := &P2PSyncer{
-		typedName:       fwkplugin.TypedName{Type: P2PSyncerType, Name: name},
-		replicaID:       podName + "-" + uuid.NewString(),
-		podName:         podName,
-		listenAddress:   listenAddress,
-		port:            port,
-		stateTTL:        stateTTL,
-		refreshInterval: refreshInterval,
-		ctx:             ctx,
-		stop:            stop,
-		links:           map[types.NamespacedName]*peerLink{},
-		sent:            map[fwkdl.StateKey]map[string]*sentValue{},
-		specs:           map[fwkdl.StateKey]*keySpec{},
-		received:        map[fwkdl.StateKey]map[string]map[string]*receivedValue{},
-		peers:           map[string]*peerState{},
-		queueFullLog:    rate.Sometimes{Interval: errorLogPeriod},
-		decodeLog:       rate.Sometimes{Interval: errorLogPeriod},
-		dialLog:         rate.Sometimes{Interval: errorLogPeriod},
-		newPeerLog:      rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
-		lostPeerLog:     rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
-		peerLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
+		typedName:     fwkplugin.TypedName{Type: P2PSyncerType, Name: name},
+		replicaID:     podName + "-" + uuid.NewString(),
+		podName:       podName,
+		listenAddress: listenAddress,
+		port:          port,
+		ctx:           ctx,
+		stop:          stop,
+		links:         map[types.NamespacedName]*peerLink{},
+		sent:          map[fwkdl.StateKey]map[string]*sentValue{},
+		specs:         map[fwkdl.StateKey]*keySpec{},
+		received:      map[fwkdl.StateKey]map[string]map[string]*receivedValue{},
+		peers:         map[string]*peerState{},
+		queueFullLog:  rate.Sometimes{Interval: errorLogPeriod},
+		decodeLog:     rate.Sometimes{Interval: errorLogPeriod},
+		dialLog:       rate.Sometimes{Interval: errorLogPeriod},
+		newPeerLog:    rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
+		lostPeerLog:   rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
+		peerLimitLog:  rate.Sometimes{Interval: errorLogPeriod},
 	}
+	s.stateTTLNanos.Store(int64(stateTTL))
+	s.refreshIntervalNanos.Store(int64(refreshInterval))
 	s.linkList.Store(&[]*peerLink{})
 	s.server = grpc.NewServer(
 		grpc.ForceServerCodec(frameCodec{}),
@@ -394,7 +433,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			failures[endpointID] = fmt.Errorf("p2p-syncer: encode: %w", err)
 			continue
 		}
-		if prev, ok := sent[endpointID]; ok && now.Sub(prev.sentAt) < s.refreshInterval && bytes.Equal(prev.data, data) {
+		if prev, ok := sent[endpointID]; ok && now.Sub(prev.sentAt) < s.refreshInterval() && bytes.Equal(prev.data, data) {
 			continue
 		}
 		values[endpointID] = data
@@ -678,7 +717,7 @@ func (s *P2PSyncer) maintain() {
 			now := time.Now()
 			s.expire(now)
 			s.reconcileLinks(now)
-			if now.Sub(time.Unix(0, s.lastSend.Load())) >= s.refreshInterval {
+			if now.Sub(time.Unix(0, s.lastSend.Load())) >= s.refreshInterval() {
 				_ = s.broadcast(heartbeatKey, envelope{})
 			}
 		}
@@ -689,13 +728,14 @@ func (s *P2PSyncer) maintain() {
 // sending, whether it exited or is unreachable, stops counting stateTTL after
 // its last message.
 func (s *P2PSyncer) expire(now time.Time) {
+	ttl := s.stateTTL()
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	for key, byEndpoint := range s.received {
 		for endpointID, byReplica := range byEndpoint {
 			expired := false
 			for replica, rv := range byReplica {
-				if now.Sub(rv.receivedAt) > s.stateTTL {
+				if now.Sub(rv.receivedAt) > ttl {
 					delete(byReplica, replica)
 					expired = true
 				}
@@ -709,11 +749,11 @@ func (s *P2PSyncer) expire(now time.Time) {
 		}
 	}
 	for replica, peer := range s.peers {
-		if now.Sub(peer.heardAt) > s.stateTTL {
+		if now.Sub(peer.heardAt) > ttl {
 			delete(s.peers, replica)
 			s.lostPeerLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: no message from peer for stateTTL", "pod", peer.pod, "replica", replica,
-					"stateTTL", s.stateTTL)
+					"stateTTL", ttl)
 			})
 		}
 	}
@@ -769,7 +809,7 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 		down := link.downSince.Load()
 		if down == 0 {
 			link.reported = false
-		} else if !link.reported && now.Sub(time.Unix(0, down)) > s.stateTTL {
+		} else if !link.reported && now.Sub(time.Unix(0, down)) > s.stateTTL() {
 			link.reported = true
 			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link not connected", "peer", id.String(), "address", address,
 				"since", time.Unix(0, down), "state", link.conn.GetState().String())

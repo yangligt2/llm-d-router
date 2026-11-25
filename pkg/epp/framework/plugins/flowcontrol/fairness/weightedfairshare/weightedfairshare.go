@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"sync"
@@ -103,12 +104,10 @@ func (c Config) validate() error {
 var (
 	_ flowcontrol.FairnessPolicy  = &weightedFairShare{}
 	_ fwkrh.ResponseBodyProcessor = &weightedFairShare{}
+	_ fwkplugin.Reloadable        = &weightedFairShare{}
 )
 
-type weightedFairShare struct {
-	name string
-	cfg  Config
-
+type fairShareCore struct {
 	// Keyed by FlowKey, so a tenant's flows at different priorities are accounted separately.
 	state sync.Map // flowcontrol.FlowKey -> *flowState
 
@@ -120,20 +119,35 @@ type weightedFairShare struct {
 	weightGauge   *prometheus.GaugeVec
 }
 
+type weightedFairShare struct {
+	name string
+	cfg  Config
+	core *fairShareCore
+}
+
+func decodeConfig(name string, parameters *json.Decoder) (Config, error) {
+	cfg := DefaultConfig()
+	if parameters != nil {
+		if err := parameters.Decode(&cfg); err != nil {
+			return Config{}, fmt.Errorf("invalid config for %s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
+		}
+	}
+	if err := cfg.validate(); err != nil {
+		return Config{}, fmt.Errorf("%s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
+	}
+	cfg.FlowWeights = maps.Clone(cfg.FlowWeights)
+	return cfg, nil
+}
+
 // WeightedFairShareFairnessPolicyFactory constructs the policy from its parameters block.
 func WeightedFairShareFairnessPolicyFactory(
 	name string,
 	parameters *json.Decoder,
 	handle fwkplugin.Handle,
 ) (fwkplugin.Plugin, error) {
-	cfg := DefaultConfig()
-	if parameters != nil {
-		if err := parameters.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
-		}
-	}
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("%s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
+	cfg, err := decodeConfig(name, parameters)
+	if err != nil {
+		return nil, err
 	}
 	if name == "" {
 		name = WeightedFairShareFairnessPolicyType
@@ -150,7 +164,37 @@ func WeightedFairShareFairnessPolicyFactory(
 			}
 		}
 	}
-	return &weightedFairShare{name: name, cfg: cfg, vserviceGauge: vservice, weightGauge: weight}, nil
+	core := &fairShareCore{
+		vserviceGauge: vservice,
+		weightGauge:   weight,
+	}
+	return &weightedFairShare{name: name, cfg: cfg, core: core}, nil
+}
+
+// Reload validates updated parameters without mutating live state or re-registering collectors,
+// refreshing weight gauges for active flows once CommitFunc runs.
+func (p *weightedFairShare) Reload(
+	parameters *json.Decoder,
+	_ fwkplugin.Handle,
+) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	cfg, err := decodeConfig(p.name, parameters)
+	if err != nil {
+		return nil, nil, err
+	}
+	next := &weightedFairShare{
+		name: p.name,
+		cfg:  cfg,
+		core: p.core,
+	}
+	commit := func() {
+		p.core.state.Range(func(key, _ any) bool {
+			if fk, ok := key.(flowcontrol.FlowKey); ok {
+				setFlowGauge(p.core.weightGauge, fk, next.weightFor(fk))
+			}
+			return true
+		})
+	}
+	return next, commit, nil
 }
 
 func (p *weightedFairShare) TypedName() fwkplugin.TypedName {
@@ -199,7 +243,7 @@ func (p *weightedFairShare) Pick(
 		key := queue.FlowKey()
 		vs, raised := p.stateFor(key).catchUp(minVS.virtualService, now)
 		if raised {
-			setFlowGauge(p.vserviceGauge, key, vs)
+			setFlowGauge(p.core.vserviceGauge, key, vs)
 		}
 
 		wait := now.Sub(head.EnqueueTime())
@@ -244,7 +288,7 @@ func (p *weightedFairShare) ResponseBody(
 	}
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
 	vs := p.stateFor(key).charge(cost/p.weightFor(key), time.Now())
-	setFlowGauge(p.vserviceGauge, key, vs)
+	setFlowGauge(p.core.vserviceGauge, key, vs)
 }
 
 // flowState is one flow's virtual service; lastSeen drives idle pruning.
@@ -282,21 +326,21 @@ func (s *flowState) lastTouch() time.Time {
 }
 
 func (p *weightedFairShare) stateFor(key flowcontrol.FlowKey) *flowState {
-	if v, ok := p.state.Load(key); ok {
+	if v, ok := p.core.state.Load(key); ok {
 		if st, ok := v.(*flowState); ok {
 			return st
 		}
 	}
 	candidate := &flowState{}
-	actual, loaded := p.state.LoadOrStore(key, candidate)
+	actual, loaded := p.core.state.LoadOrStore(key, candidate)
 	st, ok := actual.(*flowState)
 	if !ok {
 		return candidate
 	}
 	if !loaded {
-		// The weight is fixed for the policy's lifetime, so it is published once per flow.
-		setFlowGauge(p.weightGauge, key, p.weightFor(key))
-		setFlowGauge(p.vserviceGauge, key, 0)
+		// Publish initial gauges when the flow is first tracked; Reload refreshes weights on commit.
+		setFlowGauge(p.core.weightGauge, key, p.weightFor(key))
+		setFlowGauge(p.core.vserviceGauge, key, 0)
 	}
 	return st
 }
@@ -315,11 +359,11 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 		return
 	}
 	interval := int64(p.cfg.SweepSeconds * float64(time.Second))
-	last := p.lastSweep.Load()
+	last := p.core.lastSweep.Load()
 	if last != 0 && now.UnixNano()-last < interval {
 		return
 	}
-	if !p.lastSweep.CompareAndSwap(last, now.UnixNano()) {
+	if !p.core.lastSweep.CompareAndSwap(last, now.UnixNano()) {
 		return // another caller owns this interval
 	}
 	p.prune(now)
@@ -328,21 +372,21 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 // prune drops flows untouched for longer than the idle TTL, with their metric series.
 func (p *weightedFairShare) prune(now time.Time) {
 	ttl := time.Duration(p.cfg.IdleTTLSeconds * float64(time.Second))
-	p.state.Range(func(key, value any) bool {
+	p.core.state.Range(func(key, value any) bool {
 		st, ok := value.(*flowState)
 		if !ok {
-			p.state.Delete(key)
+			p.core.state.Delete(key)
 			return true
 		}
 		// A zero timestamp is a freshly created entry Pick has not read yet.
 		if touched := st.lastTouch(); touched.IsZero() || now.Sub(touched) <= ttl {
 			return true
 		}
-		p.state.Delete(key)
+		p.core.state.Delete(key)
 		if fk, ok := key.(flowcontrol.FlowKey); ok {
 			priority := strconv.Itoa(fk.Priority)
-			p.vserviceGauge.DeleteLabelValues(fk.ID, priority)
-			p.weightGauge.DeleteLabelValues(fk.ID, priority)
+			p.core.vserviceGauge.DeleteLabelValues(fk.ID, priority)
+			p.core.weightGauge.DeleteLabelValues(fk.ID, priority)
 		}
 		return true
 	})

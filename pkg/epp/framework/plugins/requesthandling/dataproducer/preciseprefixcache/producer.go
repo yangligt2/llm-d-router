@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
@@ -82,7 +83,15 @@ type PluginConfig struct {
 var (
 	_ fwkrh.DataProducer = &Producer{}
 	_ plugin.StateDumper = &Producer{}
+	_ plugin.Reloadable  = &Producer{}
 )
+
+type sharedSpeculativeState struct {
+	mu      sync.Mutex
+	cache   *ttlcache.Cache[string, *speculativeEntries]
+	leases  *speculativeLeases
+	started bool
+}
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
 // relies on, narrowed so tests can substitute a fake.
@@ -131,6 +140,13 @@ type Producer struct {
 	// sharedEvents is the index consumer bound to the kv-events-source named
 	// by kvEventsSourceRef; nil when the producer subscribes on its own.
 	sharedEvents *kvevents.Pool
+
+	kvEventsSourceRef string
+	boundSource       *srckvevents.Source
+	tokenProcSpec     []byte
+	blockIndexSpec    []byte
+	kvEventsSpec      []byte
+	specState         *sharedSpeculativeState
 }
 
 // ConfigParser decodes the plugin parameters over their defaults. The loader
@@ -201,8 +217,14 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		if err := source.AddConsumer(p.TypedName(), p.sharedEvents); err != nil {
 			return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 		}
+		p.boundSource = source
 	}
 	return p, nil
+}
+
+func canonicalSpecJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 // New constructs a precise-prefix-cache-producer. The instance name becomes
@@ -217,6 +239,12 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	if config.KVEventsConfig == nil {
 		config.KVEventsConfig = kvevents.DefaultConfig()
 	}
+	tokenProcSpec := canonicalSpecJSON(config.TokenProcessorConfig)
+	var blockIndexSpec []byte
+	if config.IndexerConfig != nil {
+		blockIndexSpec = canonicalSpecJSON(config.IndexerConfig.KVBlockIndexConfig)
+	}
+	kvEventsSpec := canonicalSpecJSON(config.KVEventsConfig)
 
 	var podSelector labels.Selector
 	if kc := config.KVEventsConfig; kc.DiscoverPods && kc.PodDiscoveryConfig != nil && kc.PodDiscoveryConfig.PodLabelSelector != "" {
@@ -292,11 +320,127 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		seedDecode:         config.SeedDecodeWhenDisaggregated,
 		blockSizeTokens:    tokenProcessor.BlockSize(),
 		subscriberCtx:      ctx,
+		kvEventsSourceRef:  config.KVEventsSourceRef,
+		tokenProcSpec:      tokenProcSpec,
+		blockIndexSpec:     blockIndexSpec,
+		kvEventsSpec:       kvEventsSpec,
+		specState: &sharedSpeculativeState{
+			cache:   speculativeCache,
+			leases:  speculativeLeases,
+			started: speculativeCache != nil,
+		},
 	}
 	if subscribersManager != nil {
 		producer.subscribersManager = subscribersManager
 	}
 	return producer, nil
+}
+
+// Reload updates backend tier weights, speculative indexing settings, and decode
+// seeding while retaining the live KV-block index and ZMQ event subscriptions.
+func (p *Producer) Reload(rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, plugin.CommitFunc, error) {
+	parsed, err := ConfigParser(rawParameters, handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	parameters := parsed.(PluginConfig)
+	if parameters.TokenProcessorConfig == nil {
+		parameters.TokenProcessorConfig = kvblock.DefaultTokenProcessorConfig()
+	}
+	if parameters.KVEventsConfig == nil {
+		parameters.KVEventsConfig = kvevents.DefaultConfig()
+	}
+
+	if parameters.KVEventsSourceRef != p.kvEventsSourceRef {
+		return nil, nil, plugin.ErrReloadFallbackToFactory
+	}
+	if parameters.KVEventsSourceRef != "" {
+		source, srcErr := plugin.PluginByType[*srckvevents.Source](handle, parameters.KVEventsSourceRef)
+		if srcErr != nil {
+			return nil, nil, fmt.Errorf("failed to reload %s plugin: kvEventsSourceRef: %w", PluginType, srcErr)
+		}
+		if source != p.boundSource {
+			return nil, nil, plugin.ErrReloadFallbackToFactory
+		}
+	} else if !bytes.Equal(canonicalSpecJSON(parameters.KVEventsConfig), p.kvEventsSpec) {
+		return nil, nil, plugin.ErrReloadFallbackToFactory
+	}
+
+	if !bytes.Equal(canonicalSpecJSON(parameters.TokenProcessorConfig), p.tokenProcSpec) ||
+		!bytes.Equal(canonicalSpecJSON(parameters.IndexerConfig.KVBlockIndexConfig), p.blockIndexSpec) {
+		return nil, nil, plugin.ErrReloadFallbackToFactory
+	}
+
+	speculativeTTL, err := parseSpeculativeTTL(parameters)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	nextIndexer := p.kvCacheIndexer
+	if realIdx, ok := p.kvCacheIndexer.(*kvcache.Indexer); ok {
+		nextIndexer = realIdx.WithBackendConfigs(parameters.IndexerConfig.BackendConfigs)
+	}
+
+	sharedSpec := p.specState
+	if sharedSpec == nil {
+		sharedSpec = &sharedSpeculativeState{
+			cache:   p.speculativeCache,
+			leases:  p.speculativeLeases,
+			started: p.speculativeCache != nil,
+		}
+		p.specState = sharedSpec
+	}
+
+	sharedSpec.mu.Lock()
+	specCache := sharedSpec.cache
+	specLeases := sharedSpec.leases
+	sharedSpec.mu.Unlock()
+
+	var pendingStartCache *ttlcache.Cache[string, *speculativeEntries]
+	var pendingStartLeases *speculativeLeases
+	if parameters.SpeculativeIndexing && specCache == nil {
+		pendingStartCache, pendingStartLeases = newUnstartedSpeculativeCache(p.subscriberCtx, speculativeTTL, nextIndexer.KVBlockIndex())
+		specCache = pendingStartCache
+		specLeases = pendingStartLeases
+	}
+
+	next := &Producer{
+		typedName:          p.typedName,
+		kvCacheIndexer:     nextIndexer,
+		subscribersManager: p.subscribersManager,
+		kvEventsConfig:     p.kvEventsConfig,
+		podSelector:        p.podSelector,
+		dk:                 p.dk,
+		pluginState:        p.pluginState,
+		speculativeCache:   specCache,
+		speculativeLeases:  specLeases,
+		speculativeTTL:     speculativeTTL,
+		speculativeEnabled: parameters.SpeculativeIndexing,
+		seedDecode:         parameters.SeedDecodeWhenDisaggregated,
+		blockSizeTokens:    p.blockSizeTokens,
+		subscriberCtx:      p.subscriberCtx,
+		sharedEvents:       p.sharedEvents,
+		kvEventsSourceRef:  p.kvEventsSourceRef,
+		boundSource:        p.boundSource,
+		tokenProcSpec:      p.tokenProcSpec,
+		blockIndexSpec:     p.blockIndexSpec,
+		kvEventsSpec:       p.kvEventsSpec,
+		specState:          sharedSpec,
+	}
+
+	if pendingStartCache == nil {
+		return next, nil, nil
+	}
+	return next, func() {
+		sharedSpec.mu.Lock()
+		if !sharedSpec.started {
+			sharedSpec.cache = pendingStartCache
+			sharedSpec.leases = pendingStartLeases
+			sharedSpec.started = true
+			startSpeculativeCache(p.subscriberCtx, pendingStartCache)
+		}
+		sharedSpec.mu.Unlock()
+	}, nil
 }
 
 // TypedName returns the plugin's registered type and name.

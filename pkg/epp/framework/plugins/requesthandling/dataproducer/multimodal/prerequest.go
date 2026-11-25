@@ -40,7 +40,7 @@ type podPlacement struct {
 // shared completion flag makes cleanup idempotent when response processing and
 // PluginState eviction race.
 type placementState struct {
-	producer   *Producer
+	core       *encoderCacheCore
 	placements []podPlacement
 	completed  *atomic.Bool
 }
@@ -60,7 +60,7 @@ func (s *placementState) Clone() plugin.StateData {
 		}
 	}
 	return &placementState{
-		producer:   s.producer,
+		core:       s.core,
 		placements: placements,
 		completed:  s.completed,
 	}
@@ -70,18 +70,18 @@ func (s *placementState) OnEvicted(requestID string, _ plugin.StateKey) {
 	if !s.claimCompletion() {
 		return
 	}
-	go s.producer.completePlacements(requestID, s.placements, false)
+	go s.core.completePlacements(requestID, s.placements, false)
 }
 
 func (s *placementState) complete(requestID string, commitPending bool) {
 	if !s.claimCompletion() {
 		return
 	}
-	s.producer.completePlacements(requestID, s.placements, commitPending)
+	s.core.completePlacements(requestID, s.placements, commitPending)
 }
 
 func (s *placementState) claimCompletion() bool {
-	return s != nil && s.producer != nil && s.completed != nil && s.completed.CompareAndSwap(false, true)
+	return s != nil && s.core != nil && s.completed != nil && s.completed.CompareAndSwap(false, true)
 }
 
 // PreRequest records the selected endpoint(s) for each hash in the current request.
@@ -111,7 +111,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		return nil
 	}
 	p.pluginState.Write(request.RequestID, plugin.StateKey(ProducerType), &placementState{
-		producer:   p,
+		core:       p.encoderCacheCore,
 		placements: placements,
 		completed:  &atomic.Bool{},
 	})
@@ -144,12 +144,12 @@ func (p *Producer) acquirePlacements(requestID string, targets []scheduling.Endp
 	return placements
 }
 
-func (p *Producer) completePlacements(requestID string, placements []podPlacement, commitPending bool) {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
+func (c *encoderCacheCore) completePlacements(requestID string, placements []podPlacement, commitPending bool) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
 
 	for _, placement := range placements {
-		cache, ok := p.caches[placement.pod]
+		cache, ok := c.caches[placement.pod]
 		if !ok {
 			continue
 		}

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,29 +49,37 @@ const (
 
 var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
 
+type rolloutCore struct {
+	typedName              fwkplugin.TypedName
+	scope                  labels.Selector
+	revisionLabelKey       string
+	roleLabelKey           string
+	active                 bool
+	localRevisionDecisions *fwkplugin.PluginState
+	selections             *selectionFractions
+
+	mu                  sync.RWMutex
+	pods                map[types.NamespacedName]podInfo
+	distribution        revisionDistribution
+	mode                GatingMode
+	requiredRoles       []string
+	coordinationEnabled bool
+}
+
 // Screener gates revisions before scheduling. ResponseHeader stamps the
 // selected endpoint's revision.
 type Screener struct {
-	typedName                fwkplugin.TypedName
+	*rolloutCore
 	config                   Config
-	scope                    labels.Selector
 	revisionHeaderName       string
-	revisionLabelKey         string
-	roleLabelKey             string
 	revisionDecisionStateKey fwkdl.StateKey
 	handle                   fwkplugin.Handle
-	localRevisionDecisions   *fwkplugin.PluginState
 	overflowGuard            fwksched.Filter
 
-	// prefixCache, prefixMatchDataKey, and selections are set only when
+	// prefixCache and prefixMatchDataKey are set only when
 	// affinity.prefixCache is configured.
 	prefixCache        *RevisionPrefixCache
 	prefixMatchDataKey fwkplugin.DataKey
-	selections         *selectionFractions
-
-	mu           sync.RWMutex
-	pods         map[types.NamespacedName]podInfo
-	distribution revisionDistribution
 }
 
 type podInfo struct {
@@ -88,6 +97,7 @@ type revisionDistribution struct {
 var (
 	_ fwkplugin.Plugin              = (*Screener)(nil)
 	_ fwkplugin.ConsumerPlugin      = (*Screener)(nil)
+	_ fwkplugin.Reloadable          = (*Screener)(nil)
 	_ fwkrh.Screener                = (*Screener)(nil)
 	_ fwkrh.ResponseHeaderProcessor = (*Screener)(nil)
 	_ fwkdl.Registrant              = (*Screener)(nil)
@@ -144,24 +154,105 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		revisionLabelKey = config.RevisionGating.RevisionLabelKey
 		roleLabelKey = config.RevisionGating.RoleLabelKey
 	}
+	active := config.RevisionGating.Active()
+	var mode GatingMode
+	var requiredRoles []string
+	if active {
+		mode = config.RevisionGating.Mode
+		requiredRoles = slices.Clone(config.RevisionGating.RequiredRoles)
+	}
+	ctx := context.Background()
+	if handle != nil && handle.Context() != nil {
+		ctx = handle.Context()
+	}
+	core := &rolloutCore{
+		typedName:              fwkplugin.TypedName{Type: PluginType, Name: name},
+		scope:                  scope,
+		revisionLabelKey:       revisionLabelKey,
+		roleLabelKey:           roleLabelKey,
+		active:                 active,
+		localRevisionDecisions: fwkplugin.NewPluginState(ctx),
+		selections:             newSelectionFractions(),
+		pods:                   make(map[types.NamespacedName]podInfo),
+		mode:                   mode,
+		requiredRoles:          requiredRoles,
+		coordinationEnabled:    config.RevisionGating.coordinationEnabled(),
+	}
+	return newOuterScreener(core, config, revisionHeaderName, handle)
+}
+
+func newOuterScreener(core *rolloutCore, config Config, revisionHeaderName string, handle fwkplugin.Handle) *Screener {
 	screener := &Screener{
-		typedName:                fwkplugin.TypedName{Type: PluginType, Name: name},
+		rolloutCore:              core,
 		config:                   config,
-		scope:                    scope,
 		revisionHeaderName:       revisionHeaderName,
-		revisionLabelKey:         revisionLabelKey,
-		roleLabelKey:             roleLabelKey,
-		revisionDecisionStateKey: fwkdl.StateKey("disaggregatedset-rollout:" + name),
+		revisionDecisionStateKey: fwkdl.StateKey("disaggregatedset-rollout:" + core.typedName.Name),
 		handle:                   handle,
-		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
-		pods:                     make(map[types.NamespacedName]podInfo),
 	}
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache
 		screener.prefixMatchDataKey = attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(screener.prefixCache.ProducerName)
-		screener.selections = newSelectionFractions()
 	}
 	return screener
+}
+
+// Reload validates updated rollout parameters, resolves any overflow guard
+// against handle, and preserves the warmed Pod revision state when the Pod
+// selector, label keys, and active gating state are unchanged.
+func (c *Screener) Reload(parameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	if parameters == nil {
+		return nil, nil, errors.New("disaggregatedset-rollout-screener requires parameters")
+	}
+	parsed, err := ConfigParser(parameters, handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	config := *parsed.(*Config)
+	if err := config.Validate(); err != nil {
+		return nil, nil, err
+	}
+	revisionHeaderName := ""
+	revisionLabelKey := ""
+	roleLabelKey := ""
+	if config.RevisionGating != nil {
+		revisionHeaderName = config.RevisionGating.RevisionHeaderName
+		revisionLabelKey = config.RevisionGating.RevisionLabelKey
+		roleLabelKey = config.RevisionGating.RoleLabelKey
+	}
+	active := config.RevisionGating.Active()
+	if config.Scope.LabelSelector != c.config.Scope.LabelSelector ||
+		revisionLabelKey != c.revisionLabelKey ||
+		roleLabelKey != c.roleLabelKey ||
+		active != c.active {
+		return nil, nil, fwkplugin.ErrReloadFallbackToFactory
+	}
+
+	core := c.rolloutCore
+	next := newOuterScreener(core, config, revisionHeaderName, handle)
+	if err := next.resolveOverflowGuard(); err != nil {
+		return nil, nil, err
+	}
+
+	var newMode GatingMode
+	var newRequiredRoles []string
+	if active {
+		newMode = config.RevisionGating.Mode
+		newRequiredRoles = slices.Clone(config.RevisionGating.RequiredRoles)
+	}
+	newCoordinationEnabled := config.RevisionGating.coordinationEnabled()
+	return next, func() {
+		core.mu.Lock()
+		defer core.mu.Unlock()
+		if core.mode != newMode {
+			for revision := range core.distribution.roleCounts {
+				revisionGatingShare.DeleteLabelValues(PluginType, core.typedName.Name, string(core.mode), revision)
+			}
+		}
+		core.mode = newMode
+		core.requiredRoles = newRequiredRoles
+		core.coordinationEnabled = newCoordinationEnabled
+		core.rebuildDistributionLocked()
+	}, nil
 }
 
 func (c *Screener) TypedName() fwkplugin.TypedName { return c.typedName }
@@ -206,10 +297,10 @@ func (c *Screener) Consumes() fwkplugin.DataDependencies {
 // RegisterDependencies requests the framework-owned core/v1 Pod notification
 // source. No controller-runtime Manager or Kubernetes client enters the plugin.
 func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
-	if !c.config.RevisionGating.Active() {
+	if !c.active {
 		return nil
 	}
-	handler := &podNotificationHandler{screener: c}
+	handler := &podNotificationHandler{core: c.rolloutCore}
 	return registrar.Register(fwkdl.PendingRegistration{
 		Owner:      c.typedName,
 		SourceType: sourcenotifications.NotificationSourceType,
@@ -234,11 +325,11 @@ func (c *Screener) ResponseHeader(_ context.Context, _ *fwksched.InferenceReques
 }
 
 type podNotificationHandler struct {
-	screener *Screener
+	core *rolloutCore
 }
 
 func (h *podNotificationHandler) TypedName() fwkplugin.TypedName {
-	return fwkplugin.TypedName{Type: podExtractorType, Name: h.screener.typedName.Name + "/pod"}
+	return fwkplugin.TypedName{Type: podExtractorType, Name: h.core.typedName.Name + "/pod"}
 }
 
 func (h *podNotificationHandler) GVK() schema.GroupVersionKind { return podGVK }
@@ -249,7 +340,7 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	}
 	key := types.NamespacedName{Name: event.Object.GetName(), Namespace: event.Object.GetNamespace()}
 	if event.Type == fwkdl.EventDelete {
-		h.screener.removePod(key)
+		h.core.removePod(key)
 		return nil
 	}
 
@@ -257,24 +348,24 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(event.Object.Object, pod); err != nil {
 		return fmt.Errorf("convert Pod notification %s: %w", key, err)
 	}
-	if !h.screener.tracksPod(pod) {
-		h.screener.removePod(key)
+	if !h.core.tracksPod(pod) {
+		h.core.removePod(key)
 		return nil
 	}
 
-	h.screener.mu.Lock()
-	h.screener.pods[key] = podInfo{
-		revision: pod.Labels[h.screener.revisionLabelKey],
-		role:     pod.Labels[h.screener.roleLabelKey],
+	h.core.mu.Lock()
+	h.core.pods[key] = podInfo{
+		revision: pod.Labels[h.core.revisionLabelKey],
+		role:     pod.Labels[h.core.roleLabelKey],
 		ready:    podutil.IsPodReady(pod),
 	}
-	h.screener.rebuildDistributionLocked()
-	h.screener.mu.Unlock()
+	h.core.rebuildDistributionLocked()
+	h.core.mu.Unlock()
 	return nil
 }
 
-func (c *Screener) tracksPod(pod *corev1.Pod) bool {
-	if pod == nil || !c.config.RevisionGating.Active() {
+func (c *rolloutCore) tracksPod(pod *corev1.Pod) bool {
+	if pod == nil || !c.active {
 		return false
 	}
 	if !c.scope.Matches(labels.Set(pod.Labels)) {
@@ -283,19 +374,19 @@ func (c *Screener) tracksPod(pod *corev1.Pod) bool {
 	return pod.Labels[c.revisionLabelKey] != "" && pod.Labels[c.roleLabelKey] != ""
 }
 
-func (c *Screener) removePod(key types.NamespacedName) {
+func (c *rolloutCore) removePod(key types.NamespacedName) {
 	c.mu.Lock()
 	delete(c.pods, key)
 	c.rebuildDistributionLocked()
 	c.mu.Unlock()
 }
 
-func (c *Screener) rebuildDistributionLocked() {
+func (c *rolloutCore) rebuildDistributionLocked() {
 	var requiredRoles []string
 	var mode GatingMode
-	if c.config.RevisionGating.Active() {
-		requiredRoles = c.config.RevisionGating.RequiredRoles
-		mode = c.config.RevisionGating.Mode
+	if c.active {
+		requiredRoles = c.requiredRoles
+		mode = c.mode
 	}
 	roleCounts := make(map[string]map[string]int)
 	observedRevisions := make(map[string]struct{})
@@ -309,7 +400,7 @@ func (c *Screener) rebuildDistributionLocked() {
 	}
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode)
-	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
+	next.needsCoordination = c.coordinationEnabled && len(observedRevisions) > 1
 	c.distribution = next
 	recordRevisionGatingShares(c.typedName.Name, mode, previous, c.distribution)
 }
@@ -373,7 +464,7 @@ func dominantRole(covered map[string]map[string]int, requiredRoles []string) str
 	return dominant
 }
 
-func (c *Screener) distributionSnapshot() revisionDistribution {
+func (c *rolloutCore) distributionSnapshot() revisionDistribution {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.distribution

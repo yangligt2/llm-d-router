@@ -116,24 +116,26 @@ type request struct {
 	started      bool
 }
 
+type stateCore struct {
+	demand *lorascore.Demand
+	now    func() time.Time
+
+	mu        sync.Mutex
+	requests  map[string]*request
+	endpoints map[string]liveEndpoint
+	pods      map[string]*residency.Pod
+}
+
 // Plugin is the scorer and its feeding hooks.
 type Plugin struct {
 	typedName  fwkplugin.TypedName
 	baseModels map[string]bool
 	weights    lorascore.Weights
 	cpuSlots   int
-	demand     *lorascore.Demand
-	now        func() time.Time
-
-	mu       sync.Mutex
-	requests map[string]*request // by RequestID
-	// endpoints is the endpoint object last added under each live ID. The
-	// runtime builds a fresh object for each add and dispatches a delete with
-	// the object it added, so a delete for a replaced object is told apart.
-	endpoints map[string]liveEndpoint
-	// pods is the estimate for each live ID.
-	pods map[string]*residency.Pod
+	*stateCore
 }
+
+var _ fwkplugin.Reloadable = (*Plugin)(nil)
 
 // liveEndpoint is the endpoint object last added under an ID, and when.
 type liveEndpoint struct {
@@ -174,11 +176,58 @@ func newPlugin(name string, p Parameters) (*Plugin, error) {
 		baseModels: bases,
 		weights:    p.Weights,
 		cpuSlots:   p.MaxCPULoras,
-		demand:     demand,
-		now:        time.Now,
-		requests:   map[string]*request{},
-		endpoints:  map[string]liveEndpoint{},
-		pods:       map[string]*residency.Pod{},
+		stateCore: &stateCore{
+			demand:    demand,
+			now:       time.Now,
+			requests:  map[string]*request{},
+			endpoints: map[string]liveEndpoint{},
+			pods:      map[string]*residency.Pod{},
+		},
+	}, nil
+}
+
+// Reload validates updated parameters and returns a new scorer sharing live pod
+// residency estimates, active request records, and adapter demand history.
+func (s *Plugin) Reload(params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	p := DefaultParameters()
+	if params != nil {
+		if err := params.Decode(&p); err != nil {
+			return nil, nil, fmt.Errorf("%s: parameters: %w", Type, err)
+		}
+	}
+	halfLife := time.Minute
+	if p.DemandHalfLife != "" {
+		d, err := time.ParseDuration(p.DemandHalfLife)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: demandHalfLife: %w", Type, err)
+		}
+		halfLife = d
+	}
+	validated, err := newPlugin(s.typedName.Name, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	if handle != nil {
+		for _, existing := range handle.GetAllPlugins() {
+			if existing.TypedName().Type == Type && existing.TypedName().Name != s.typedName.Name {
+				return nil, nil, fmt.Errorf("multiple %q instances configured (%s, %s); only one instance is supported",
+					Type, existing.TypedName(), s.typedName)
+			}
+		}
+	}
+	validated.stateCore = s.stateCore
+	prevCPUSlots := s.cpuSlots
+	nextCPUSlots := validated.cpuSlots
+	return validated, func() {
+		now := s.now()
+		s.demand.SetHalfLife(halfLife, now)
+		if nextCPUSlots != prevCPUSlots {
+			s.mu.Lock()
+			for _, pod := range s.pods {
+				pod.SetCapacity(pod.GPUSlots(), nextCPUSlots)
+			}
+			s.mu.Unlock()
+		}
 	}, nil
 }
 

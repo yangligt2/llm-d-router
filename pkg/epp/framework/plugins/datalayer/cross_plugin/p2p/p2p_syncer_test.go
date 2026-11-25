@@ -212,8 +212,8 @@ func TestFactoryConfiguration(t *testing.T) {
 			syncer := plugin.(*P2PSyncer)
 			t.Cleanup(syncer.close)
 			assert.Nil(t, syncer.listener, "the factory opens no port")
-			assert.Equal(t, 3*time.Second, syncer.stateTTL)
-			assert.Equal(t, 50*time.Millisecond, syncer.refreshInterval)
+			assert.Equal(t, 3*time.Second, syncer.stateTTL())
+			assert.Equal(t, 50*time.Millisecond, syncer.refreshInterval())
 			assert.Equal(t, P2PSyncerType, syncer.TypedName().Type)
 		})
 	}
@@ -347,7 +347,7 @@ func TestUnchangedValueIsResentOnlyAfterRefreshInterval(t *testing.T) {
 	assert.Equal(t, first, receivedAt(), "an unchanged value is not resent within refreshInterval")
 
 	a.syncer.sendMu.Lock()
-	a.syncer.sent[testStateKey][testEndpointID].sentAt = time.Now().Add(-a.syncer.refreshInterval)
+	a.syncer.sent[testStateKey][testEndpointID].sentAt = time.Now().Add(-a.syncer.refreshInterval())
 	a.syncer.sendMu.Unlock()
 	a.publish(t)
 	require.Eventually(t, func() bool { return receivedAt().After(first) }, time.Second, time.Millisecond)

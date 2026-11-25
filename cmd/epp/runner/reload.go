@@ -248,7 +248,7 @@ func (r *Runner) compilePhaseTwo(
 	}
 
 	fcSpec := computeFlowControlFingerprint(featureGates, eppCfg)
-	dlSpec := computeDataLayerFingerprint(workingRaw, eppCfg.DataConfig, regRecorder.regs, handle)
+	dlSpec := computeDataLayerFingerprint(workingRaw, eppCfg.DataConfig, regRecorder.regs, handle, stagePool)
 
 	keepStage = true
 	return &stagedGeneration{
@@ -398,27 +398,40 @@ func computeFlowControlFingerprint(
 	return string(encoded)
 }
 
+func pluginCoreToken(p fwkplugin.Plugin, stagePool *loader.StagePool) string {
+	if p == nil {
+		return "nil"
+	}
+	if stagePool != nil {
+		if entry := stagePool.Lookup(p.TypedName().Name); entry != nil && entry.Core != nil {
+			return fmt.Sprintf("%s@core:%p", p.TypedName().String(), entry.Core)
+		}
+	}
+	return pluginIdentityToken(p)
+}
+
 func computeDataLayerFingerprint(
 	raw *configapiv1.EndpointPickerConfig,
 	dlCfg *datalayer.Config,
 	pendingRegs []fwkdl.PendingRegistration,
 	handle fwkplugin.Handle,
+	stagePool *loader.StagePool,
 ) string {
 	var parts []string
 	if dlCfg != nil {
 		parts = append(parts, fmt.Sprintf("syncInterval=%d,pubTimeout=%d,syncer=%s",
-			dlCfg.SyncInterval, dlCfg.PublishTimeout, pluginIdentityToken(dlCfg.Syncer)))
+			dlCfg.SyncInterval, dlCfg.PublishTimeout, pluginCoreToken(dlCfg.Syncer, stagePool)))
 		for _, s := range dlCfg.Sources {
 			extTokens := make([]string, len(s.Extractors))
 			for i, ext := range s.Extractors {
-				extTokens[i] = pluginIdentityToken(ext)
+				extTokens[i] = pluginCoreToken(ext, stagePool)
 			}
-			parts = append(parts, fmt.Sprintf("src=%s[%s]", pluginIdentityToken(s.Plugin), strings.Join(extTokens, ",")))
+			parts = append(parts, fmt.Sprintf("src=%s[%s]", pluginCoreToken(s.Plugin, stagePool), strings.Join(extTokens, ",")))
 		}
 	}
 	if raw != nil && raw.DataLayer != nil && raw.DataLayer.Discovery != nil && raw.DataLayer.Discovery.Peers != nil {
 		ref := raw.DataLayer.Discovery.Peers.PluginRef
-		parts = append(parts, fmt.Sprintf("peers=%s:%s", ref, pluginIdentityToken(handle.Plugin(ref))))
+		parts = append(parts, fmt.Sprintf("peers=%s:%s", ref, pluginCoreToken(handle.Plugin(ref), stagePool)))
 	}
 	regTokens := make([]string, len(pendingRegs))
 	for i, reg := range pendingRegs {
@@ -430,7 +443,7 @@ func computeDataLayerFingerprint(
 			}
 		}
 		regTokens[i] = fmt.Sprintf("pend=%s->%s:%s:%s:%d",
-			pluginIdentityToken(handle.Plugin(reg.Owner.Name)),
+			pluginCoreToken(handle.Plugin(reg.Owner.Name), stagePool),
 			reg.SourceType,
 			reg.Extractor.TypedName().String(),
 			defaultSrcToken,

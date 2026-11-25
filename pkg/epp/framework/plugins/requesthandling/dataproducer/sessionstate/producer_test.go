@@ -84,8 +84,9 @@ func TestFactoryAndProduces(t *testing.T) {
 	produced, ok := producer.Produces()[expectedKey]
 	require.True(t, ok)
 	assert.IsType(t, SessionState{}, produced)
-	assert.Equal(t, defaultEvictionTTL, producer.evictionTTL)
-	assert.Equal(t, defaultEvictionSweepInterval, producer.evictionSweepInterval)
+	ttl, sweep := producer.core.config()
+	assert.Equal(t, defaultEvictionTTL, ttl)
+	assert.Equal(t, defaultEvictionSweepInterval, sweep)
 
 	dependencies := producer.Consumes()
 	consumed, ok := dependencies.Required[agentidentity.AgentIdentityKey]
@@ -210,8 +211,9 @@ func TestFactoryParameters(t *testing.T) {
 			require.NoError(t, err)
 			producer, ok := plg.(*Producer)
 			require.True(t, ok)
-			assert.Equal(t, test.wantTTL, producer.evictionTTL)
-			assert.Equal(t, test.wantSweep, producer.evictionSweepInterval)
+			ttl, sweep := producer.core.config()
+			assert.Equal(t, test.wantTTL, ttl)
+			assert.Equal(t, test.wantSweep, sweep)
 		})
 	}
 }
@@ -434,7 +436,7 @@ func TestProduceIsNoOp(t *testing.T) {
 
 	_, published := ReadSessionState(request)
 	assert.False(t, published)
-	assert.Zero(t, registrySessionCount(&producer.registry))
+	assert.Zero(t, registrySessionCount(&producer.core.registry))
 }
 
 func TestPendingRequestKeepsSessionFromEviction(t *testing.T) {
@@ -473,15 +475,15 @@ func TestPendingRequestKeepsSessionFromEviction(t *testing.T) {
 			// The request waits in a flow-control queue for longer than the TTL.
 			ttl := time.Hour
 			start := time.Now().Add(-2 * ttl)
-			setRegistrySessionTimes(t, &producer.registry, "session-a", start, start)
-			producer.registry.EvictIdle(time.Now(), ttl)
-			require.Equal(t, 1, registrySessionCount(&producer.registry), "a session with a pending request must remain")
+			setRegistrySessionTimes(t, &producer.core.registry, "session-a", start, start)
+			producer.core.registry.EvictIdle(time.Now(), ttl)
+			require.Equal(t, 1, registrySessionCount(&producer.core.registry), "a session with a pending request must remain")
 
 			test.finish(producer, request)
-			setRegistrySessionTimes(t, &producer.registry, "session-a", start, start)
-			setRegistryLastResponseAt(t, &producer.registry, "session-a", start)
-			producer.registry.EvictIdle(time.Now(), ttl)
-			assert.Zero(t, registrySessionCount(&producer.registry), "the session is evictable once the request leaves")
+			setRegistrySessionTimes(t, &producer.core.registry, "session-a", start, start)
+			setRegistryLastResponseAt(t, &producer.core.registry, "session-a", start)
+			producer.core.registry.EvictIdle(time.Now(), ttl)
+			assert.Zero(t, registrySessionCount(&producer.core.registry), "the session is evictable once the request leaves")
 		})
 	}
 }

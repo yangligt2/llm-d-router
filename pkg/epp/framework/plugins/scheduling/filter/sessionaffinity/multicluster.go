@@ -27,6 +27,7 @@ import (
 const MultiClusterFilterType = "multicluster-session-affinity-filter"
 
 var _ fwksched.Filter = &MultiClusterFilter{}
+var _ fwkplugin.Reloadable = &MultiClusterFilter{}
 
 // MultiClusterFactory builds the cross-cluster session-affinity filter.
 func MultiClusterFactory(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -42,6 +43,16 @@ func MultiClusterFactory(name string, params *json.Decoder, handle fwkplugin.Han
 // right cluster-endpoint and this delegates without translation.
 type MultiClusterFilter struct {
 	*SessionAffinity
+}
+
+// Reload reloads the underlying SessionAffinity filter and preserves the
+// multi-cluster plugin type.
+func (f *MultiClusterFilter) Reload(params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, fwkplugin.CommitFunc, error) {
+	inner, commitFn, err := f.SessionAffinity.Reload(params, handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &MultiClusterFilter{SessionAffinity: inner.(*SessionAffinity)}, commitFn, nil
 }
 
 // TypedName reports the multi-cluster type with this instance's name.
