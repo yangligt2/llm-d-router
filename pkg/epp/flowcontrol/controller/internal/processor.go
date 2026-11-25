@@ -69,6 +69,16 @@ var ErrProcessorBusy = errors.New("processor is busy")
 // To ensure correctness and high performance, the processor uses a single-goroutine, actor-based model. The main run
 // loop is the sole writer for all state-mutating operations. This makes complex transactions (like capacity checks)
 // inherently atomic without coarse-grained locks.
+// RuntimeConfig groups the hot-reloadable policy and timeout dependencies of a Processor.
+type RuntimeConfig struct {
+	SaturationDetector   flowcontrol.SaturationDetector
+	UsageLimitPolicy     flowcontrol.UsageLimitPolicy
+	BandSelectionPolicy  flowcontrol.BandSelectionPolicy
+	NoEndpointRequestTTL time.Duration
+	CleanupSweepInterval time.Duration
+	Reclamation          *ReclamationController
+}
+
 type Processor struct {
 	poolName             string
 	registry             contracts.FlowRegistry
@@ -85,6 +95,10 @@ type Processor struct {
 	// reclamation, when non-nil, enables demand-driven in-flight eviction on HoL blocking.
 	// See docs/flow-control-eviction.md.
 	reclamation *ReclamationController
+
+	runtimeOverride atomic.Pointer[RuntimeConfig]
+	reloadCh        chan struct{}
+	sweepReloadCh   chan struct{}
 
 	// lifecycleCtx controls the processor's lifetime. Monitored by Submit* methods for safe shutdown.
 	lifecycleCtx context.Context
@@ -161,11 +175,44 @@ func NewProcessor(
 		lifecycleCtx:         ctx,
 		enqueueChan:          make(chan *FlowItem, enqueueChannelBufferSize),
 		reclamation:          reclamation,
+		reloadCh:             make(chan struct{}, 1),
+		sweepReloadCh:        make(chan struct{}, 1),
 	}
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
 	p.regime.Store(&regimeSample{})
 	return p
+}
+
+// UpdateRuntimeConfig publishes a new RuntimeConfig snapshot to the processor loops.
+func (p *Processor) UpdateRuntimeConfig(rt RuntimeConfig) {
+	p.runtimeOverride.Store(&rt)
+	if p.reloadCh != nil {
+		select {
+		case p.reloadCh <- struct{}{}:
+		default:
+		}
+	}
+	if p.sweepReloadCh != nil {
+		select {
+		case p.sweepReloadCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p *Processor) activeRuntime() RuntimeConfig {
+	if override := p.runtimeOverride.Load(); override != nil {
+		return *override
+	}
+	return RuntimeConfig{
+		SaturationDetector:   p.saturationDetector,
+		UsageLimitPolicy:     p.usageLimitPolicy,
+		BandSelectionPolicy:  p.bandSelectionPolicy,
+		NoEndpointRequestTTL: p.noEndpointRequestTTL,
+		CleanupSweepInterval: p.cleanupSweepInterval,
+		Reclamation:          p.reclamation,
+	}
 }
 
 // Submit attempts a non-blocking handoff of an item to the processor's internal enqueue channel.
@@ -237,11 +284,18 @@ func (p *Processor) Run(ctx context.Context) {
 	dispatchTicker := p.clock.NewTicker(time.Millisecond)
 	defer dispatchTicker.Stop()
 
+	var gcTicker clock.Ticker
+	var gcInterval time.Duration
 	var gcCh <-chan time.Time
 	var priorityBandUpdateCh <-chan map[int]struct{}
 	if p.registryBackground != nil {
-		gcTicker := p.clock.NewTicker(p.registryBackground.FlowGCTimeout())
-		defer gcTicker.Stop()
+		gcInterval = p.registryBackground.FlowGCTimeout()
+		gcTicker = p.clock.NewTicker(gcInterval)
+		defer func() {
+			if gcTicker != nil {
+				gcTicker.Stop()
+			}
+		}()
 		gcCh = gcTicker.C()
 		priorityBandUpdateCh = p.registryBackground.PriorityBandUpdateChannel()
 	}
@@ -278,6 +332,15 @@ func (p *Processor) Run(ctx context.Context) {
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
 		case <-dispatchTicker.C():
 			p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+		case <-p.reloadCh:
+			if p.registryBackground != nil {
+				if nextInterval := p.registryBackground.FlowGCTimeout(); nextInterval > 0 && nextInterval != gcInterval {
+					gcTicker.Stop()
+					gcInterval = nextInterval
+					gcTicker = p.clock.NewTicker(gcInterval)
+					gcCh = gcTicker.C()
+				}
+			}
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -318,7 +381,7 @@ func (p *Processor) enqueue(item *FlowItem) {
 
 	// The active queue-wait budget includes time spent in the processor's enqueue buffer.
 	regime := p.regime.Load()
-	if isExpired(item, p.clock.Now(), regime, p.noEndpointRequestTTL) {
+	if isExpired(item, p.clock.Now(), regime, p.activeRuntime().NoEndpointRequestTTL) {
 		p.finalizeAndRecordDrop(item, expiryError(regime.empty))
 		return
 	}
@@ -462,10 +525,14 @@ func (p *Processor) recordCapacityUtilization() {
 	if global.CapacityRequests > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationRequests(p.poolName,
 			float64(global.Len)/float64(global.CapacityRequests))
+	} else {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(p.poolName)
 	}
 	if global.CapacityBytes > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationBytes(p.poolName,
 			float64(global.ByteSize)/float64(global.CapacityBytes))
+	} else {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(p.poolName)
 	}
 }
 
@@ -487,6 +554,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
 
+	rt := p.activeRuntime()
 	pool := p.endpointCandidates.Locate(ctx, nil)
 
 	// Run is the sole writer, so the load and the store cannot interleave with another write.
@@ -515,14 +583,14 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
 			continue
 		}
-		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
+		stageSat := rt.SaturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
 			saturation = stageSat
 		}
 	}
 	if saturation < 0 {
-		saturation = p.saturationDetector.Saturation(ctx, pool)
+		saturation = rt.SaturationDetector.Saturation(ctx, pool)
 	} else {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
 		metrics.DeleteFlowControlDetectorSaturationStage("")
@@ -536,7 +604,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 
 	priorities := p.registry.AllOrderedPriorityLevels()
 	ceilings := p.ceilingsBuffer(len(priorities))
-	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
+	rt.UsageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
 
 	// --- Viability Check (Saturation/HoL Blocking) ---
 	// Ceilings are monotonically non-increasing per the UsageLimitPolicy contract, so the gated bands form a
@@ -550,7 +618,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	}
 
 	order := p.orderBuffer(len(priorities))
-	p.bandSelectionPolicy.Rank(ctx, flowcontrol.BandSelectionParameters{
+	rt.BandSelectionPolicy.Rank(ctx, flowcontrol.BandSelectionParameters{
 		Saturation: saturation,
 		Priorities: priorities,
 		Ceilings:   ceilings,
@@ -581,7 +649,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 
 		// --- Dispatch ---
 		req := item.OriginalRequest()
-		dispatched, err := p.dispatchItem(item)
+		dispatched, err := p.dispatchItemWithDetector(item, rt.SaturationDetector)
 		if err != nil {
 			p.logger.Error(err, "Failed to dispatch item, skipping priority band for this cycle",
 				"flowKey", req.FlowKey(), "requestID", req.ID())
@@ -592,7 +660,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 			// before any lower-ranked band is offered the slot.
 			return false
 		}
-		p.bandSelectionPolicy.RecordDispatch(ctx, priority)
+		rt.BandSelectionPolicy.RecordDispatch(ctx, priority)
 		return true
 	}
 
@@ -601,8 +669,8 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	if breakIdx < len(priorities) {
 		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
 			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
-		if p.reclamation != nil {
-			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
+		if rt.Reclamation != nil {
+			p.maybeReclaimWith(ctx, rt.Reclamation, saturation, priorities, ceilings, breakIdx)
 		}
 	}
 	return false
@@ -695,6 +763,13 @@ func (p *Processor) selectItem(
 // dispatchItem handles the final steps of dispatching an item: removing it from the queue and finalizing its outcome.
 // It reports whether the item was actually dispatched.
 func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, error) {
+	return p.dispatchItemWithDetector(itemAcc, p.activeRuntime().SaturationDetector)
+}
+
+func (p *Processor) dispatchItemWithDetector(
+	itemAcc flowcontrol.QueueItemAccessor,
+	saturationDetector flowcontrol.SaturationDetector,
+) (bool, error) {
 	req := itemAcc.OriginalRequest()
 	key := req.FlowKey()
 	managedQ, err := p.registry.ManagedQueue(key)
@@ -723,13 +798,16 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 		return false, nil
 	}
 
-	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
-	reserved := tracksReservations && reservationTracker.ReserveDispatch(req.ID())
+	reservationTracker, tracksReservations := saturationDetector.(flowcontrol.DispatchReservationTracker)
+	var pinnedTracker flowcontrol.DispatchReservationTracker
+	if tracksReservations && reservationTracker.ReserveDispatch(req.ID()) {
+		pinnedTracker = reservationTracker
+	}
 	p.logger.V(logutil.TRACE).Info("Item dispatched.", "flowKey", req.FlowKey(), "requestID", req.ID())
-	removedItem.FinalizeWithError(nil)
+	removedItem.FinalizeDispatched(pinnedTracker)
 	if outcome := removedItem.FinalState().Outcome; outcome != types.QueueOutcomeDispatched {
-		if reserved {
-			reservationTracker.ReleaseDispatch(req.ID())
+		if pinnedTracker != nil {
+			pinnedTracker.ReleaseDispatch(req.ID())
 		}
 		p.recordDrop(outcome)
 		return false, nil
@@ -746,13 +824,24 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 	logger.V(logutil.DEFAULT).Info("Cleanup sweep goroutine starting.")
 	defer logger.V(logutil.DEFAULT).Info("Cleanup sweep goroutine stopped.")
 
-	ticker := p.clock.NewTicker(p.cleanupSweepInterval)
-	defer ticker.Stop()
+	sweepInterval := p.activeRuntime().CleanupSweepInterval
+	ticker := p.clock.NewTicker(sweepInterval)
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-p.sweepReloadCh:
+			if nextInterval := p.activeRuntime().CleanupSweepInterval; nextInterval > 0 && nextInterval != sweepInterval {
+				ticker.Stop()
+				sweepInterval = nextInterval
+				ticker = p.clock.NewTicker(sweepInterval)
+			}
 		case <-ticker.C():
 			p.sweepFinalizedItems()
 			p.flushDropSummary()
@@ -769,6 +858,7 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 func (p *Processor) sweepFinalizedItems() {
 	now := p.clock.Now()
 	regime := p.regime.Load()
+	noEndpointTTL := p.activeRuntime().NoEndpointRequestTTL
 	expiryErr := expiryError(regime.empty)
 
 	processFn := func(managedQ contracts.ManagedQueue, logger logr.Logger) {
@@ -781,7 +871,7 @@ func (p *Processor) sweepFinalizedItems() {
 			if item.FinalState() != nil {
 				return true
 			}
-			if !isExpired(item, now, regime, p.noEndpointRequestTTL) {
+			if !isExpired(item, now, regime, noEndpointTTL) {
 				return false
 			}
 			// Finalizing here rather than in a separate pass keeps expiry to a single scan. Finalization is

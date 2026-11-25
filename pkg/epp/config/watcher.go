@@ -52,23 +52,31 @@ const (
 
 // ReadConfigFileBounded reads path up to MaxConfigFileSize bytes.
 func ReadConfigFileBounded(path string) ([]byte, error) {
+	return ReadFileBounded(path, MaxConfigFileSize)
+}
+
+// ReadFileBounded reads path up to maxBytes bytes.
+func ReadFileBounded(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxConfigFileSize
+	}
 	cleanPath := filepath.Clean(path)
-	f, err := os.Open(cleanPath) // #nosec G304 -- path is the operator-configured --config-file path
+	f, err := os.Open(cleanPath) // #nosec G304 -- path is the operator-configured file path
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() && info.Size() > MaxConfigFileSize {
-		return nil, fmt.Errorf("configuration file %q (%d bytes) exceeds %d-byte limit", cleanPath, info.Size(), MaxConfigFileSize)
+	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() && info.Size() > maxBytes {
+		return nil, fmt.Errorf("configuration file %q (%d bytes) exceeds %d-byte limit", cleanPath, info.Size(), maxBytes)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, MaxConfigFileSize+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > MaxConfigFileSize {
-		return nil, fmt.Errorf("configuration file %q exceeds %d-byte limit", cleanPath, MaxConfigFileSize)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("configuration file %q exceeds %d-byte limit", cleanPath, maxBytes)
 	}
 	return data, nil
 }
@@ -123,6 +131,15 @@ func WithInitialContent(content []byte, existed bool) WatcherOption {
 	}
 }
 
+// WithMaxFileSize overrides the maximum accepted file size in bytes.
+func WithMaxFileSize(maxBytes int64) WatcherOption {
+	return func(w *FileWatcher) {
+		if maxBytes > 0 {
+			w.maxFileSize = maxBytes
+		}
+	}
+}
+
 // FileWatcher watches a configuration file's parent directory for direct edits,
 // atomic renames, and Kubernetes ConfigMap ..data symlink swaps, backed by a
 // bounded periodic poll.
@@ -130,6 +147,7 @@ type FileWatcher struct {
 	path            string
 	dir             string
 	targetBase      string
+	maxFileSize     int64
 	debounce        time.Duration
 	maxDebounceWait time.Duration
 	pollInterval    time.Duration
@@ -161,6 +179,7 @@ func NewFileWatcher(path string, handler WatcherHandler, opts ...WatcherOption) 
 		path:            cleanPath,
 		dir:             dir,
 		targetBase:      filepath.Base(cleanPath),
+		maxFileSize:     MaxConfigFileSize,
 		debounce:        DefaultReloadDebounce,
 		maxDebounceWait: DefaultMaxDebounceWait,
 		pollInterval:    DefaultReloadPollInterval,
@@ -302,7 +321,7 @@ func (w *FileWatcher) checkAndDeliver(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	data, err := ReadConfigFileBounded(w.path)
+	data, err := ReadFileBounded(w.path, w.maxFileSize)
 	if err != nil {
 		if !w.fileEverExisted && errors.Is(err, os.ErrNotExist) {
 			return

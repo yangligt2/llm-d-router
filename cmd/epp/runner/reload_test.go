@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
@@ -107,6 +108,8 @@ func bootReloadTestRunner(t *testing.T, opts *runserver.Options) (*Runner, datas
 
 	scheduler := scheduling.NewSchedulerWithConfig(r.schedulerConfig)
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds))
+	r.resolvedPoolName = opts.PoolName
+	r.bandControlPlane = fcregistry.NewDynamicPriorityBandControlPlane()
 	endpointCandidates, admissionController, _, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates)
 	r.endpointCandidates = endpointCandidates
 	r.activeAdmissionController = admissionController

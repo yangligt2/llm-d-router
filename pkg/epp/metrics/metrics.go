@@ -659,11 +659,30 @@ func RecordFlowControlGlobalCapacityUtilizationRequests(inferencePool string, ra
 	llmdFlowControlGlobalCapacityUtilizationRequests.WithLabelValues(inferencePool).Set(ratio)
 }
 
+// DeleteFlowControlGlobalCapacityUtilizationRequests removes the global request-count utilization series when
+// global request capacity is unconfigured.
+func DeleteFlowControlGlobalCapacityUtilizationRequests(inferencePool string) {
+	llmdFlowControlGlobalCapacityUtilizationRequests.DeleteLabelValues(inferencePool)
+}
+
 // RecordFlowControlGlobalCapacityUtilizationBytes sets the all-bands byte-size capacity utilization ratio
 // (occupancy/global capacity, 0.0-1.0). Global capacity is optional, so callers only invoke this when one is
 // configured; otherwise no series is emitted rather than a misleading 0.
 func RecordFlowControlGlobalCapacityUtilizationBytes(inferencePool string, ratio float64) {
 	llmdFlowControlGlobalCapacityUtilizationBytes.WithLabelValues(inferencePool).Set(ratio)
+}
+
+// DeleteFlowControlGlobalCapacityUtilizationBytes removes the global byte-size utilization series when
+// global byte capacity is unconfigured.
+func DeleteFlowControlGlobalCapacityUtilizationBytes(inferencePool string) {
+	llmdFlowControlGlobalCapacityUtilizationBytes.DeleteLabelValues(inferencePool)
+}
+
+// DeleteFlowControlPriorityBandSeries removes per-band capacity utilization series when a priority band is deleted.
+func DeleteFlowControlPriorityBandSeries(priority string) {
+	labels := prometheus.Labels{"priority": priority}
+	llmdFlowControlCapacityUtilizationRequests.DeletePartialMatch(labels)
+	llmdFlowControlCapacityUtilizationBytes.DeletePartialMatch(labels)
 }
 
 // IncFlowControlRequestsTotal increments the total request counter for a given outcome.

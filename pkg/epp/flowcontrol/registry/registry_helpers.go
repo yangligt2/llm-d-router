@@ -19,8 +19,10 @@ package registry
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
@@ -29,21 +31,16 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 )
 
+type bandSnapshot struct {
+	config         PriorityBandConfig
+	fairnessPolicy flowcontrol.FairnessPolicy
+	policyState    any
+}
+
 // priorityBand holds all managedQueues and configuration for a single priority level.
 type priorityBand struct {
-	// --- Immutable (set at construction) ---
-
-	// fairnessPolicy is the singleton plugin instance governing this band.
-	// It is duplicated here from the config to allow lock-free access on the hot path.
-	fairnessPolicy flowcontrol.FairnessPolicy
-
-	// policyState holds the opaque, mutable state for the fairness policy.
-	// It is initialized once at creation via fairnessPolicy.NewState() and exposed via GetPolicyState().
-	policyState any
-
-	// config is the local copy of the band's definition. It is immutable after the band is published to the
-	// registry; hot-path readers (CapacitySnapshot) rely on this to read capacities lock-free.
-	config PriorityBandConfig
+	priority int
+	snap     atomic.Pointer[bandSnapshot]
 
 	// priorityBandAccessor is a preallocated flowcontrol.PriorityBandAccessor for this priorityBand.
 	priorityBandAccessor *priorityBandAccessor
@@ -69,11 +66,42 @@ type priorityBand struct {
 
 // capacityDimension returns this band's current occupancy against its configured limits.
 func (b *priorityBand) capacityDimension() contracts.CapacityDimension {
+	cfg := b.snap.Load().config
 	return contracts.CapacityDimension{
 		Len:              clamp.Uint64(b.stats.len.Load()),
 		ByteSize:         clamp.Uint64(b.stats.byteSize.Load()),
-		CapacityRequests: b.config.MaxRequests,
-		CapacityBytes:    b.config.MaxBytes,
+		CapacityRequests: cfg.MaxRequests,
+		CapacityBytes:    cfg.MaxBytes,
+	}
+}
+
+func sameFairnessPolicyState(oldP, newP flowcontrol.FairnessPolicy) bool {
+	if oldP == nil || newP == nil {
+		return false
+	}
+	tOld, tNew := reflect.TypeOf(oldP), reflect.TypeOf(newP)
+	if tOld != tNew {
+		return false
+	}
+	if tOld.Kind() == reflect.Pointer && reflect.ValueOf(oldP).Pointer() == reflect.ValueOf(newP).Pointer() {
+		return true
+	}
+	return oldP.TypedName().Type != "" && oldP.TypedName() == newP.TypedName()
+}
+
+func (b *priorityBand) updateConfigLocked(newCfg *PriorityBandConfig) {
+	oldSnap := b.snap.Load()
+	policyState := oldSnap.policyState
+	if !sameFairnessPolicyState(oldSnap.fairnessPolicy, newCfg.FairnessPolicy) {
+		policyState = newCfg.FairnessPolicy.NewState(context.Background())
+	}
+	b.snap.Store(&bandSnapshot{
+		config:         *clonePriorityBandConfig(newCfg),
+		fairnessPolicy: newCfg.FairnessPolicy,
+		policyState:    policyState,
+	})
+	for _, mq := range b.queues {
+		mq.updateOrderingPolicy(newCfg.OrderingPolicy)
 	}
 }
 
@@ -98,11 +126,14 @@ func (b *priorityBand) setQueueActivity(mq *managedQueue, active bool) {
 func (fr *FlowRegistry) initPriorityBand(bandConfig *PriorityBandConfig) {
 	policyState := bandConfig.FairnessPolicy.NewState(context.Background())
 	band := &priorityBand{
-		config:         *bandConfig,
-		queues:         make(map[string]*managedQueue),
+		priority: bandConfig.Priority,
+		queues:   make(map[string]*managedQueue),
+	}
+	band.snap.Store(&bandSnapshot{
+		config:         *clonePriorityBandConfig(bandConfig),
 		fairnessPolicy: bandConfig.FairnessPolicy,
 		policyState:    policyState,
-	}
+	})
 	band.priorityBandAccessor = &priorityBandAccessor{registry: fr, band: band}
 	fr.priorityBands.Store(bandConfig.Priority, band)
 
@@ -134,7 +165,7 @@ func (fr *FlowRegistry) priorityBandDefaultRequestTTL(priority int) (time.Durati
 	if !ok {
 		return 0, false
 	}
-	defaultRequestTTL := bandValue.(*priorityBand).config.DefaultRequestTTL
+	defaultRequestTTL := bandValue.(*priorityBand).snap.Load().config.DefaultRequestTTL
 	if defaultRequestTTL == nil {
 		return 0, false
 	}
@@ -160,14 +191,13 @@ func (fr *FlowRegistry) ManagedQueue(key flowcontrol.FlowKey) (contracts.Managed
 }
 
 // FairnessPolicy retrieves a priority band's configured FairnessPolicy.
-// This read is lock-free as the policy instance is immutable after the registry is initialized.
 func (fr *FlowRegistry) FairnessPolicy(priority int) (flowcontrol.FairnessPolicy, error) {
 	val, ok := fr.priorityBands.Load(priority)
 	if !ok {
 		return nil, fmt.Errorf("failed to get fairness policy for priority %d: %w",
 			priority, contracts.ErrPriorityBandNotFound)
 	}
-	return val.(*priorityBand).fairnessPolicy, nil
+	return val.(*priorityBand).snap.Load().fairnessPolicy, nil
 }
 
 // PriorityBandAccessor retrieves a read-only view for a given priority level.
@@ -252,13 +282,12 @@ var _ flowcontrol.PriorityBandAccessor = &priorityBandAccessor{}
 
 // Priority returns the numerical priority level of this band.
 func (a *priorityBandAccessor) Priority() int {
-	return a.band.config.Priority
+	return a.band.priority
 }
 
 // PolicyState returns the opaque, mutable state for the fairness policy scoped to this band.
-// We don't need a lock because the pointer to the state object itself is immutable.
 func (a *priorityBandAccessor) PolicyState() any {
-	return a.band.policyState
+	return a.band.snap.Load().policyState
 }
 
 // FlowKeys returns a slice of all flow keys within this priority band.
@@ -273,7 +302,7 @@ func (a *priorityBandAccessor) FlowKeys() []flowcontrol.FlowKey {
 	}
 	a.registry.mu.RUnlock()
 
-	priority := a.band.config.Priority
+	priority := a.band.priority
 	flowKeys := make([]flowcontrol.FlowKey, len(ids))
 	for i, id := range ids {
 		flowKeys[i] = flowcontrol.FlowKey{ID: id, Priority: priority}

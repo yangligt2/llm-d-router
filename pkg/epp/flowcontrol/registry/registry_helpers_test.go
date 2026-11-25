@@ -124,8 +124,8 @@ func TestRegistry_New(t *testing.T) {
 		val, ok := h.registry.priorityBands.Load(highPriority)
 		bandHigh := val.(*priorityBand)
 		require.True(t, ok, "Priority band %d (High) must be initialized", highPriority)
-		require.NotNil(t, bandHigh.fairnessPolicy, "Fairness policy must be instantiated during construction")
-		assert.Equal(t, DefaultFairnessPolicyRef, bandHigh.fairnessPolicy.TypedName().Name,
+		require.NotNil(t, bandHigh.snap.Load().fairnessPolicy, "Fairness policy must be instantiated during construction")
+		assert.Equal(t, DefaultFairnessPolicyRef, bandHigh.snap.Load().fairnessPolicy.TypedName().Name,
 			"Must match the configured fairness policy implementation")
 	})
 }

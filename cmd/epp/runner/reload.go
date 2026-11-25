@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,6 +39,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	fccontroller "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
+	fceviction "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -536,6 +540,142 @@ func waitForPluginReadiness(ctx context.Context, plugins []fwkplugin.Plugin, tim
 	}
 }
 
+type flowControlRuntime struct {
+	cancel     context.CancelFunc
+	registry   *fcregistry.FlowRegistry
+	controller *fccontroller.FlowController
+	admission  *requestcontrol.FlowControlAdmissionController
+	evictor    *fceviction.RequestEvictor
+	bandPlane  *fcregistry.DynamicPriorityBandControlPlane
+
+	refs       atomic.Int32
+	retireOnce sync.Once
+}
+
+func newFlowControlRuntime(
+	servingCtx context.Context,
+	poolName string,
+	opts *runserver.Options,
+	eppCfg *config.Config,
+	endpointCandidates contracts.EndpointCandidates,
+	bandPlane *fcregistry.DynamicPriorityBandControlPlane,
+) *flowControlRuntime {
+	fcCtx, cancel := context.WithCancel(servingCtx)
+	registry := fcregistry.NewFlowRegistry(eppCfg.FlowControlConfig.Registry, setupLog)
+
+	ctrlCfg := eppCfg.FlowControlConfig.Controller.Clone()
+	deps := fccontroller.Deps{
+		Registry:            registry,
+		SaturationDetector:  eppCfg.SaturationDetector,
+		EndpointCandidates:  endpointCandidates,
+		UsageLimitPolicy:    eppCfg.FlowControlConfig.UsageLimitPolicy,
+		BandSelectionPolicy: eppCfg.FlowControlConfig.BandSelectionPolicy,
+	}
+
+	var requestEvictor *fceviction.RequestEvictor
+	if ctrlCfg.EnableEviction {
+		var err error
+		requestEvictor, err = buildRequestEvictor()
+		if err != nil {
+			setupLog.Error(err, "Failed to build eviction plumbing; in-flight eviction disabled")
+		} else {
+			deps.InFlightEvictor = requestEvictor
+			grace := deriveEvictionConfirmationGrace(eppCfg.SaturationDetector, opts)
+			ctrlCfg.EvictionConfirmationGrace = grace
+			eppCfg.FlowControlConfig.Controller.EvictionConfirmationGrace = grace
+		}
+	}
+
+	fc := fccontroller.NewFlowController(fcCtx, poolName, ctrlCfg, deps)
+	admission := requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates)
+	rt := &flowControlRuntime{
+		cancel:     cancel,
+		registry:   registry,
+		controller: fc,
+		admission:  admission,
+		evictor:    requestEvictor,
+		bandPlane:  bandPlane,
+	}
+	rt.refs.Store(1)
+	if bandPlane != nil {
+		bandPlane.SetBackend(registry)
+	}
+	return rt
+}
+
+func (rt *flowControlRuntime) acquire() *flowControlRuntime {
+	rt.refs.Add(1)
+	return rt
+}
+
+func (rt *flowControlRuntime) release() {
+	if rt == nil {
+		return
+	}
+	if rt.refs.Add(-1) == 0 {
+		rt.retireOnce.Do(func() {
+			if rt.bandPlane != nil {
+				rt.bandPlane.DetachBackend(rt.registry)
+			}
+			if rt.cancel != nil {
+				rt.cancel()
+			}
+		})
+	}
+}
+
+func (rt *flowControlRuntime) attachToSnapshot(snap *RuntimeSnapshot) {
+	if rt == nil || snap == nil {
+		return
+	}
+	prev := snap.onRetire
+	snap.onRetire = func() {
+		if prev != nil {
+			prev()
+		}
+		rt.release()
+	}
+}
+
+func (rt *flowControlRuntime) activeEvictor(eppCfg *config.Config) *fceviction.RequestEvictor {
+	if rt == nil || eppCfg == nil || eppCfg.FlowControlConfig == nil || !eppCfg.FlowControlConfig.Controller.EnableEviction {
+		return nil
+	}
+	return rt.evictor
+}
+
+func (rt *flowControlRuntime) update(eppCfg *config.Config, opts *runserver.Options) (*fceviction.RequestEvictor, error) {
+	ctrlCfg := eppCfg.FlowControlConfig.Controller.Clone()
+	deps := fccontroller.UpdateDeps{
+		SaturationDetector:  eppCfg.SaturationDetector,
+		UsageLimitPolicy:    eppCfg.FlowControlConfig.UsageLimitPolicy,
+		BandSelectionPolicy: eppCfg.FlowControlConfig.BandSelectionPolicy,
+	}
+	var activeEvictor *fceviction.RequestEvictor
+	if ctrlCfg.EnableEviction {
+		if rt.evictor == nil {
+			evictor, err := buildRequestEvictor()
+			if err != nil {
+				setupLog.Error(err, "Failed to build eviction plumbing; in-flight eviction disabled")
+			} else {
+				rt.evictor = evictor
+			}
+		}
+		if rt.evictor != nil {
+			activeEvictor = rt.evictor
+			deps.InFlightEvictor = rt.evictor
+			ctrlCfg.EvictionConfirmationGrace = deriveEvictionConfirmationGrace(eppCfg.SaturationDetector, opts)
+		}
+	}
+	if err := rt.registry.UpdateConfig(eppCfg.FlowControlConfig.Registry); err != nil {
+		return nil, err
+	}
+	if err := rt.controller.UpdateConfig(ctrlCfg, deps); err != nil {
+		return nil, err
+	}
+	return activeEvictor, nil
+}
+
 // ConfigManager executes serialized four-stage reload transactions
 // (Stage -> WarmAndVerify -> Commit -> ReferenceCountedRetire).
 type ConfigManager struct {
@@ -621,9 +761,6 @@ func (cm *ConfigManager) Reload(ctx context.Context, content []byte) error {
 	if err := checkBootstrapInvariants(active.BootstrapSpec, candidateBootstrap); err != nil {
 		return fail(metrics.ConfigReloadResultBootstrapOnly, err)
 	}
-	if featureGates[flowcontrol.FeatureGate] != active.FeatureGates[flowcontrol.FeatureGate] {
-		return fail(metrics.ConfigReloadResultBootstrapOnly, fmt.Errorf("%w: featureGates.%s", ErrBootstrapOnlyChange, flowcontrol.FeatureGate))
-	}
 
 	nextGen := active.Generation + 1
 	staged, err := cm.runner.compilePhaseTwo(
@@ -649,10 +786,6 @@ func (cm *ConfigManager) Reload(ctx context.Context, content []byte) error {
 		return fail(metrics.ConfigReloadResultInvalid, err)
 	}
 
-	if staged.flowControlSpec != active.FlowControlSpec {
-		staged.stagePool.Abort()
-		return fail(metrics.ConfigReloadResultBootstrapOnly, fmt.Errorf("%w: flowControl", ErrBootstrapOnlyChange))
-	}
 	if staged.dataLayerSpec != active.DataLayerSpec {
 		staged.stagePool.Abort()
 		return fail(metrics.ConfigReloadResultBootstrapOnly, fmt.Errorf("%w: dataLayer", ErrBootstrapOnlyChange))
@@ -674,13 +807,50 @@ func (cm *ConfigManager) Reload(ctx context.Context, content []byte) error {
 	scheduler := scheduling.NewSchedulerWithConfig(staged.eppCfg.SchedulerConfig)
 	var admissionController requestcontrol.AdmissionController
 	var evictLookup handlers.EvictChannelLookup
+	var activeEvictor *fceviction.RequestEvictor
+	var snapFlowControl *flowControlRuntime
 	if staged.featureGates[flowcontrol.FeatureGate] {
-		admissionController = cm.runner.activeAdmissionController
-		if cm.runner.activeRequestEvictor != nil {
-			evictLookup = cm.runner.activeRequestEvictor.EvictionRegistry()
+		if cm.runner.activeFlowControl == nil {
+			fcRt := newFlowControlRuntime(
+				cm.runner.servingCtx,
+				cm.poolName,
+				cm.opts,
+				staged.eppCfg,
+				cm.runner.endpointCandidates,
+				cm.runner.bandControlPlane,
+			)
+			cm.runner.activeFlowControl = fcRt
+			snapFlowControl = fcRt
+			activeEvictor = fcRt.activeEvictor(staged.eppCfg)
+		} else {
+			fcRt := cm.runner.activeFlowControl
+			if staged.flowControlSpec != active.FlowControlSpec {
+				ev, err := fcRt.update(staged.eppCfg, cm.opts)
+				if err != nil {
+					logger.Error(err, "Failed to update flow control runtime in place")
+				}
+				activeEvictor = ev
+			} else {
+				activeEvictor = fcRt.activeEvictor(staged.eppCfg)
+			}
+			snapFlowControl = fcRt.acquire()
+		}
+		admissionController = cm.runner.activeFlowControl.admission
+		cm.runner.activeAdmissionController = admissionController
+		cm.runner.activeRequestEvictor = activeEvictor
+		if activeEvictor != nil {
+			evictLookup = activeEvictor.EvictionRegistry()
 		}
 	} else {
+		if cm.runner.activeFlowControl != nil {
+			if cm.runner.bandControlPlane != nil {
+				cm.runner.bandControlPlane.SetBackend(nil)
+			}
+			cm.runner.activeFlowControl = nil
+		}
 		admissionController = requestcontrol.NewLegacyAdmissionController(staged.eppCfg.SaturationDetector, cm.runner.endpointCandidates)
+		cm.runner.activeAdmissionController = admissionController
+		cm.runner.activeRequestEvictor = nil
 	}
 
 	director := requestcontrol.NewDirectorWithConfig(
@@ -691,12 +861,13 @@ func (cm *ConfigManager) Reload(ctx context.Context, content []byte) error {
 		staged.reqCtrlCfg,
 		cm.poolName,
 	)
-	if cm.runner.activeRequestEvictor != nil && staged.featureGates[flowcontrol.FeatureGate] {
-		director.SetRequestEvictor(cm.runner.activeRequestEvictor)
+	if activeEvictor != nil {
+		director.SetRequestEvictor(activeEvictor)
 	}
 
 	now := time.Now()
 	nextSnap := newRuntimeSnapshot()
+	snapFlowControl.attachToSnapshot(nextSnap)
 	nextSnap.Generation = nextGen
 	nextSnap.FullHash = fullHash
 	nextSnap.ContentHash = shortHash
@@ -767,6 +938,9 @@ func (r *Runner) initRuntimeState(
 	extraCheckers ...fwkplugin.ReadinessChecker,
 ) {
 	initSnap := newRuntimeSnapshot()
+	if r.activeFlowControl != nil {
+		r.activeFlowControl.attachToSnapshot(initSnap)
+	}
 	initSnap.Generation = 1
 	initSnap.FullHash = r.initialStaged.fullHash
 	initSnap.ContentHash = r.initialStaged.contentHash

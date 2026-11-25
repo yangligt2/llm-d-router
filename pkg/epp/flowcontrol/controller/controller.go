@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -41,6 +43,7 @@ type processor interface {
 	Run(ctx context.Context)
 	Submit(item *internal.FlowItem) error
 	SubmitOrBlock(ctx context.Context, item *internal.FlowItem) error
+	UpdateRuntimeConfig(rt internal.RuntimeConfig)
 }
 
 // processorFactory defines the signature for creating a Processor.
@@ -73,9 +76,25 @@ var _ processor = &internal.Processor{}
 //     unblocks the caller.
 //  2. Synchronous Finalization (Processor-Owned): The Processor handles Dispatch, Capacity Rejection, and Shutdown.
 //  3. Cleanup (Processor-Owned): The Processor periodically sweeps externally finalized items to reclaim capacity.
-type FlowController struct {
-	// --- Immutable dependencies (set at construction) ---
+type controllerState struct {
+	config             Config
+	saturationDetector flowcontrol.SaturationDetector
+	reclamation        *internal.ReclamationController
+	inFlightEvictor    internal.InFlightEvictor
+}
 
+// UpdateDeps groups the runtime dependencies updated during FlowController.UpdateConfig.
+type UpdateDeps struct {
+	SaturationDetector  flowcontrol.SaturationDetector
+	UsageLimitPolicy    flowcontrol.UsageLimitPolicy
+	BandSelectionPolicy flowcontrol.BandSelectionPolicy
+	InFlightEvictor     internal.InFlightEvictor
+}
+
+type FlowController struct {
+	// --- Dependencies ---
+
+	poolName            string
 	config              *Config
 	registry            contracts.FlowRegistryDataPlane
 	flowRegistry        contracts.FlowRegistry
@@ -88,6 +107,9 @@ type FlowController struct {
 	logger              logr.Logger
 	processorFactory    processorFactory
 	processor           processor
+
+	updateMu sync.Mutex
+	state    atomic.Pointer[controllerState]
 
 	// --- Lifecycle state ---
 
@@ -128,7 +150,8 @@ func NewFlowController(
 		registryBackground = bg
 	}
 	fc := &FlowController{
-		config:              config,
+		poolName:            poolName,
+		config:              config.Clone(),
 		registry:            deps.Registry,
 		flowRegistry:        deps.Registry,
 		registryBackground:  registryBackground,
@@ -201,6 +224,13 @@ func NewFlowController(
 			"confirmationTimeout", config.EvictionConfirmationTimeout)
 	}
 
+	fc.state.Store(&controllerState{
+		config:             *fc.config,
+		saturationDetector: deps.SaturationDetector,
+		reclamation:        reclamation,
+		inFlightEvictor:    deps.InFlightEvictor,
+	})
+
 	// Construct a new worker, but do not start its goroutine yet.
 	fc.processor = fc.processorFactory(
 		fc.parentCtx,
@@ -223,6 +253,87 @@ func NewFlowController(
 	go fc.processor.Run(fc.parentCtx)
 
 	return fc
+}
+
+func (fc *FlowController) activeState() controllerState {
+	if s := fc.state.Load(); s != nil {
+		return *s
+	}
+	var cfg Config
+	if fc.config != nil {
+		cfg = *fc.config
+	}
+	return controllerState{
+		config:             cfg,
+		saturationDetector: fc.saturationDetector,
+	}
+}
+
+// UpdateConfig validates and atomically updates the controller's runtime configuration,
+// policies, saturation detector, and in-flight eviction controller in place.
+func (fc *FlowController) UpdateConfig(cfg *Config, deps UpdateDeps) error {
+	if cfg == nil {
+		return errors.New("cannot update FlowController with nil config")
+	}
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	if deps.SaturationDetector == nil {
+		return errors.New("saturation detector cannot be nil")
+	}
+	if deps.UsageLimitPolicy == nil {
+		return errors.New("usage limit policy cannot be nil")
+	}
+	if deps.BandSelectionPolicy == nil {
+		return errors.New("band selection policy cannot be nil")
+	}
+
+	fc.updateMu.Lock()
+	defer fc.updateMu.Unlock()
+
+	prev := fc.activeState()
+	var reclamation *internal.ReclamationController
+	var evictor internal.InFlightEvictor
+	if cfg.EnableEviction && deps.InFlightEvictor != nil {
+		evictor = deps.InFlightEvictor
+		reclamCfg := internal.ReclamationConfig{
+			MaxRevocationsPerDecision: cfg.MaxRevocationsPerDecision,
+			ConfirmationGrace:         cfg.EvictionConfirmationGrace,
+			ConfirmationTimeout:       cfg.EvictionConfirmationTimeout,
+		}
+		if prev.reclamation != nil && prev.inFlightEvictor == deps.InFlightEvictor {
+			prev.reclamation.UpdateConfig(reclamCfg)
+			reclamation = prev.reclamation
+		} else {
+			reclamation = internal.NewReclamationController(
+				reclamCfg,
+				deps.InFlightEvictor,
+				fc.clock,
+				fc.logger,
+				fc.poolName,
+			)
+			deps.InFlightEvictor.SetEvictionTerminatedListener(reclamation.Confirm)
+		}
+	}
+
+	next := &controllerState{
+		config:             *cfg.Clone(),
+		saturationDetector: deps.SaturationDetector,
+		reclamation:        reclamation,
+		inFlightEvictor:    evictor,
+	}
+	fc.state.Store(next)
+	if fc.processor != nil {
+		fc.processor.UpdateRuntimeConfig(internal.RuntimeConfig{
+			SaturationDetector:   deps.SaturationDetector,
+			UsageLimitPolicy:     deps.UsageLimitPolicy,
+			BandSelectionPolicy:  deps.BandSelectionPolicy,
+			NoEndpointRequestTTL: cfg.NoEndpointRequestTTL,
+			CleanupSweepInterval: cfg.ExpiryCleanupInterval,
+			Reclamation:          reclamation,
+		})
+	}
+	return nil
 }
 
 // EnqueueAndWait is the primary, synchronous entry point to the Flow Control system. It submits a request and blocks
@@ -248,11 +359,23 @@ func (fc *FlowController) EnqueueAndWait(
 	ctx context.Context,
 	req flowcontrol.FlowControlRequest,
 ) (types.QueueOutcome, error) {
+	outcome, _, err := fc.EnqueueAndWaitWithReservation(ctx, req)
+	return outcome, err
+}
+
+// EnqueueAndWaitWithReservation submits req, blocks until a terminal outcome, and returns
+// the exact DispatchReservationTracker instance that reserved capacity on dispatch.
+func (fc *FlowController) EnqueueAndWaitWithReservation(
+	ctx context.Context,
+	req flowcontrol.FlowControlRequest,
+) (types.QueueOutcome, flowcontrol.DispatchReservationTracker, error) {
 	reqBytes := req.ByteSize()
 
 	// Capture the logical enqueue time before acquiring the flow. The band's TTL is only available
 	// from the acquired connection, but time spent acquiring it still counts against the queue budget.
 	enqueueTime := fc.clock.Now()
+
+	var dispatchedTracker flowcontrol.DispatchReservationTracker
 
 	// 2. Acquire a lease for the Flow.
 	// We hold this lease for the entire duration of the request (Distribution + Queueing).
@@ -301,7 +424,11 @@ func (fc *FlowController) EnqueueAndWait(
 		// Distribution was successful; ownership of the item has been transferred to a processor.
 		// Now, we block here in awaitFinalization until the request is finalized by either the processor (e.g., dispatched,
 		// rejected) or the controller itself (e.g., caller's context cancelled/TTL expired).
-		return fc.awaitFinalization(reqCtx, item)
+		err = fc.awaitFinalization(reqCtx, item)
+		if finalState := item.FinalState(); finalState != nil && finalState.Outcome == types.QueueOutcomeDispatched {
+			dispatchedTracker = finalState.ReservationTracker
+		}
+		return err
 	})
 
 	// Every finalization path wraps a family sentinel. An error without one comes from the lease machinery
@@ -313,19 +440,20 @@ func (fc *FlowController) EnqueueAndWait(
 	}
 
 	if finalOutcome != types.QueueOutcomeDispatched {
+		dispatchedTracker = nil
 		fc.logger.V(logutil.VERBOSE).Info("Request dropped",
 			"requestID", req.ID(), "flowKey", flowKey, "outcome", finalOutcome, "err", err)
 	}
 
 	metrics.IncFlowControlRequestsTotal(finalOutcome.String(), strconv.Itoa(flowKey.Priority), req.InferencePoolName())
 
-	return finalOutcome, err
+	return finalOutcome, dispatchedTracker, err
 }
 
 // ReleaseDispatchReservation marks the end of the gap between flow-control dispatch and
 // publication by request lifecycle hooks.
 func (fc *FlowController) ReleaseDispatchReservation(requestID string) {
-	if tracker, ok := fc.saturationDetector.(flowcontrol.DispatchReservationTracker); ok {
+	if tracker, ok := fc.activeState().saturationDetector.(flowcontrol.DispatchReservationTracker); ok {
 		tracker.ReleaseDispatch(requestID)
 	}
 }
@@ -490,7 +618,8 @@ func (fc *FlowController) createRequestContext(
 	bandDefaultRequestTTLSet bool,
 	enqueueTime time.Time,
 ) (context.Context, context.CancelFunc, time.Duration) {
-	saturationTTL := fc.config.DefaultRequestTTL
+	cfg := fc.activeState().config
+	saturationTTL := cfg.DefaultRequestTTL
 	if bandDefaultRequestTTLSet {
 		saturationTTL = bandDefaultRequestTTL
 	}
@@ -502,8 +631,8 @@ func (fc *FlowController) createRequestContext(
 	// A zero budget in either regime disables eviction there, so no backstop can be derived.
 	var reqCtx context.Context
 	var cancel context.CancelFunc
-	if saturationTTL > 0 && fc.config.NoEndpointRequestTTL > 0 {
-		backstop := max(saturationTTL, fc.config.NoEndpointRequestTTL) + 2*fc.config.ExpiryCleanupInterval
+	if saturationTTL > 0 && cfg.NoEndpointRequestTTL > 0 {
+		backstop := max(saturationTTL, cfg.NoEndpointRequestTTL) + 2*cfg.ExpiryCleanupInterval
 		reqCtx, cancel = context.WithDeadlineCause(ctx, enqueueTime.Add(backstop), types.ErrTTLExpired)
 	} else {
 		reqCtx, cancel = context.WithCancel(ctx)

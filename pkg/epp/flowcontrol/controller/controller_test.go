@@ -259,6 +259,8 @@ func (m *mockProcessor) SubmitOrBlock(ctx context.Context, item *internal.FlowIt
 	return nil
 }
 
+func (m *mockProcessor) UpdateRuntimeConfig(_ internal.RuntimeConfig) {}
+
 func (m *mockProcessor) Run(ctx context.Context) {
 	m.runCtxMu.Lock()
 	m.runCtx = ctx

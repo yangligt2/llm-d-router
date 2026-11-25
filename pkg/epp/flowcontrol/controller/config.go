@@ -224,6 +224,15 @@ func WithEvictionConfirmationTimeout(d time.Duration) ConfigOption {
 	}
 }
 
+// Clone returns a copy of c.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	clone := *c
+	return &clone
+}
+
 // validate checks the configuration for validity.
 func (c *Config) validate() error {
 	if c.DefaultRequestTTL < 0 {

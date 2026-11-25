@@ -66,6 +66,13 @@ type flowController interface {
 	EnqueueAndWait(ctx context.Context, req flowcontrol.FlowControlRequest) (types.QueueOutcome, error)
 }
 
+type reservationAwareFlowController interface {
+	EnqueueAndWaitWithReservation(
+		ctx context.Context,
+		req flowcontrol.FlowControlRequest,
+	) (types.QueueOutcome, flowcontrol.DispatchReservationTracker, error)
+}
+
 type dispatchReservationReleaser interface {
 	ReleaseDispatchReservation(requestID string)
 }
@@ -201,10 +208,20 @@ func (fcac *FlowControlAdmissionController) Admit(
 	// and their durations carry no signal (a capacity rejection is ~0, a TTL eviction is the configured
 	// TTL, a cancellation is the client's disconnect time).
 	start := time.Now()
-	outcome, err := fcac.flowController.EnqueueAndWait(ctx, fcReq)
+	var (
+		outcome types.QueueOutcome
+		tracker flowcontrol.DispatchReservationTracker
+		err     error
+	)
+	if rfc, ok := fcac.flowController.(reservationAwareFlowController); ok {
+		outcome, tracker, err = rfc.EnqueueAndWaitWithReservation(ctx, fcReq)
+	} else {
+		outcome, err = fcac.flowController.EnqueueAndWait(ctx, fcReq)
+	}
 	if outcome == types.QueueOutcomeDispatched {
 		reqCtx.FlowControlQueueDuration = time.Since(start)
 		reqCtx.FlowControlAdmitted = true
+		reqCtx.DispatchReservationTracker = tracker
 	}
 	logger.V(logutil.DEBUG).Info("Flow control outcome",
 		"requestID", reqCtx.SchedulingRequest.RequestID, "outcome", outcome, "error", err)

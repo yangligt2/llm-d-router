@@ -255,3 +255,17 @@ func (pq *priorityQueue) Drain() []flowcontrol.QueueItemAccessor {
 
 	return drainedItems
 }
+
+// SetOrderingPolicy updates the ordering policy and re-establishes the heap property in place.
+func (pq *priorityQueue) SetOrderingPolicy(policy flowcontrol.OrderingPolicy) {
+	if policy == nil {
+		return
+	}
+	pq.mu.Lock()
+	defer pq.mu.Unlock()
+
+	pq.heap.policy = policy
+	if len(pq.heap.items) > 1 {
+		heap.Init(pq.heap)
+	}
+}

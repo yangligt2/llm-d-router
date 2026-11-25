@@ -19,6 +19,7 @@ package registry
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-logr/logr"
 
@@ -44,10 +45,14 @@ import (
 // To keep aggregates consistent with queue state, the following must be upheld:
 //  1. Exclusive Access: All mutations on the underlying `SafeQueue` MUST be performed exclusively through this wrapper.
 //  2. Non-Autonomous State: The underlying queue must not change state autonomously (e.g., no internal TTL eviction).
+type orderingPolicyHolder struct {
+	policy flowcontrol.OrderingPolicy
+}
+
 type managedQueue struct {
 	// --- Immutable Identity & Dependencies (set at construction) ---
 	key    flowcontrol.FlowKey
-	policy flowcontrol.OrderingPolicy
+	policy atomic.Pointer[orderingPolicyHolder]
 	logger logr.Logger
 
 	// bandStats and registryStats receive this queue's measured statistics deltas: the owning priority band's
@@ -89,15 +94,25 @@ func newManagedQueue(
 	mqLogger := logger.WithName("managed-queue").WithValues("flowKey", key)
 	mq := &managedQueue{
 		queue:              queue,
-		policy:             policy,
 		key:                key,
 		bandStats:          bandStats,
 		registryStats:      registryStats,
 		onActiveTransition: onActiveTransition,
 		logger:             mqLogger,
 	}
+	mq.policy.Store(&orderingPolicyHolder{policy: policy})
 	mq.flowQueueAccessor = &flowQueueAccessor{mq: mq}
 	return mq
+}
+
+func (mq *managedQueue) updateOrderingPolicy(policy flowcontrol.OrderingPolicy) {
+	if policy == nil {
+		return
+	}
+	mq.mu.Lock()
+	mq.queue.SetOrderingPolicy(policy)
+	mq.policy.Store(&orderingPolicyHolder{policy: policy})
+	mq.mu.Unlock()
 }
 
 // FlowQueueAccessor returns a read-only, flow-aware view of this queue.
@@ -239,7 +254,12 @@ var _ flowcontrol.FlowQueueAccessor = &flowQueueAccessor{}
 func (a *flowQueueAccessor) Peek() flowcontrol.QueueItemAccessor { return a.mq.queue.Peek() }
 
 // --- Read-only methods from the managedQueue wrapper ---
-func (a *flowQueueAccessor) Len() int                                   { return a.mq.Len() }
-func (a *flowQueueAccessor) ByteSize() uint64                           { return a.mq.ByteSize() }
-func (a *flowQueueAccessor) OrderingPolicy() flowcontrol.OrderingPolicy { return a.mq.policy }
-func (a *flowQueueAccessor) FlowKey() flowcontrol.FlowKey               { return a.mq.key }
+func (a *flowQueueAccessor) Len() int         { return a.mq.Len() }
+func (a *flowQueueAccessor) ByteSize() uint64 { return a.mq.ByteSize() }
+func (a *flowQueueAccessor) OrderingPolicy() flowcontrol.OrderingPolicy {
+	if h := a.mq.policy.Load(); h != nil {
+		return h.policy
+	}
+	return nil
+}
+func (a *flowQueueAccessor) FlowKey() flowcontrol.FlowKey { return a.mq.key }

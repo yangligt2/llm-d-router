@@ -123,6 +123,14 @@ func NewReclamationController(
 	}
 }
 
+// UpdateConfig updates the reclamation tuning parameters in place while preserving
+// any outstanding revocations and cooling debits.
+func (c *ReclamationController) UpdateConfig(cfg ReclamationConfig) {
+	c.mu.Lock()
+	c.cfg = cfg
+	c.mu.Unlock()
+}
+
 // GateOpen reports whether a new reclamation decision may run: stop-and-wait, open only when
 // nothing is outstanding and nothing is cooling, i.e. every prior revocation has confirmed and had
 // ConfirmationGrace to become gauge-visible. It first retires timed-out revocations and expired
@@ -289,10 +297,25 @@ func (p *Processor) maybeReclaim(
 	ceilings []float64,
 	breakIdx int,
 ) {
-	if !p.reclamation.GateOpen(p.clock.Now()) {
+	reclamation := p.activeRuntime().Reclamation
+	if reclamation == nil {
 		return
 	}
-	victimPriority, ok := p.reclamation.VictimPriority()
+	p.maybeReclaimWith(ctx, reclamation, saturation, priorities, ceilings, breakIdx)
+}
+
+func (p *Processor) maybeReclaimWith(
+	ctx context.Context,
+	reclamation *ReclamationController,
+	saturation float64,
+	priorities []int,
+	ceilings []float64,
+	breakIdx int,
+) {
+	if !reclamation.GateOpen(p.clock.Now()) {
+		return
+	}
+	victimPriority, ok := reclamation.VictimPriority()
 	if !ok {
 		return // Nothing is evictable.
 	}
@@ -318,7 +341,7 @@ func (p *Processor) maybeReclaim(
 		if !bandHasQueuedItems(band) {
 			continue
 		}
-		p.reclamation.Reclaim(ctx, saturation, ceilings[j], priorities[j])
+		reclamation.Reclaim(ctx, saturation, ceilings[j], priorities[j])
 		return
 	}
 }

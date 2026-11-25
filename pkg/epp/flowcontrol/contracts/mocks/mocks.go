@@ -162,13 +162,14 @@ func (m *MockEndpointCandidates) Locate(ctx context.Context, requestMetadata map
 // It is used for tests that need to control the exact return values of a queue's methods without simulating the queue's
 // internal logic or state.
 type MockSafeQueue struct {
-	LenV        int
-	ByteSizeV   uint64
-	PeekV       flowcontrol.QueueItemAccessor
-	AddFunc     func(item flowcontrol.QueueItemAccessor)
-	RemoveFunc  func(handle flowcontrol.QueueItemHandle) (flowcontrol.QueueItemAccessor, error)
-	CleanupFunc func(predicate contracts.PredicateFunc) []flowcontrol.QueueItemAccessor
-	DrainFunc   func() []flowcontrol.QueueItemAccessor
+	LenV                  int
+	ByteSizeV             uint64
+	PeekV                 flowcontrol.QueueItemAccessor
+	AddFunc               func(item flowcontrol.QueueItemAccessor)
+	RemoveFunc            func(handle flowcontrol.QueueItemHandle) (flowcontrol.QueueItemAccessor, error)
+	CleanupFunc           func(predicate contracts.PredicateFunc) []flowcontrol.QueueItemAccessor
+	DrainFunc             func() []flowcontrol.QueueItemAccessor
+	SetOrderingPolicyFunc func(policy flowcontrol.OrderingPolicy)
 }
 
 func (m *MockSafeQueue) Len() int         { return m.LenV }
@@ -203,6 +204,12 @@ func (m *MockSafeQueue) Drain() []flowcontrol.QueueItemAccessor {
 		return m.DrainFunc()
 	}
 	return nil
+}
+
+func (m *MockSafeQueue) SetOrderingPolicy(policy flowcontrol.OrderingPolicy) {
+	if m.SetOrderingPolicyFunc != nil {
+		m.SetOrderingPolicyFunc(policy)
+	}
 }
 
 var _ contracts.SafeQueue = &MockSafeQueue{}

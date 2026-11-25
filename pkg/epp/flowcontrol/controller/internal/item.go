@@ -36,8 +36,9 @@ import (
 
 // FinalState encapsulates the terminal outcome of a FlowItem's lifecycle.
 type FinalState struct {
-	Outcome types.QueueOutcome
-	Err     error
+	Outcome            types.QueueOutcome
+	Err                error
+	ReservationTracker flowcontrol.DispatchReservationTracker
 }
 
 // FlowItem is the internal representation of a request managed by the Flow Controller.
@@ -170,9 +171,21 @@ func (fi *FlowItem) FinalizeWithError(err error) {
 	})
 }
 
+// FinalizeDispatched marks the item as dispatched and pins the reservation tracker
+// that accounted for the dispatch so the caller releases the exact detector instance.
+func (fi *FlowItem) FinalizeDispatched(tracker flowcontrol.DispatchReservationTracker) {
+	fi.onceFinalize.Do(func() {
+		fi.finalizeInternalWithTracker(nil, tracker)
+	})
+}
+
 // finalizeInternal is the core finalization logic. It must be called within the sync.Once.Do block.
 // It derives the outcome from the error, captures the state, stores it atomically, and signals the Done channel.
 func (fi *FlowItem) finalizeInternal(err error) {
+	fi.finalizeInternalWithTracker(err, nil)
+}
+
+func (fi *FlowItem) finalizeInternalWithTracker(err error, tracker flowcontrol.DispatchReservationTracker) {
 	outcome, ok := types.OutcomeFromError(err)
 	if !ok {
 		fi.logger.Error(err, "Invariant violation: finalization error wraps neither ErrRejected nor ErrEvicted",
@@ -180,8 +193,9 @@ func (fi *FlowItem) finalizeInternal(err error) {
 	}
 
 	finalState := &FinalState{
-		Outcome: outcome,
-		Err:     err,
+		Outcome:            outcome,
+		Err:                err,
+		ReservationTracker: tracker,
 	}
 
 	// Atomically store the pointer. This is the critical memory barrier that publishes the state safely.

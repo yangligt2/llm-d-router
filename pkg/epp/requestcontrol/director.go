@@ -360,13 +360,21 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		// Fractional milliseconds: queue waits are often below 1ms.
 		span.SetAttributes(semconv.LLMDEPPAdmissionQueueDurationMs(float64(reqCtx.FlowControlQueueDuration) / float64(time.Millisecond)))
 	}
-	reservationPending := false
-	reservationReleaser, hasReservationReleaser := d.admissionController.(dispatchReservationReleaser)
-	if hasReservationReleaser {
-		reservationPending = true
+	var releaseReservation func()
+	if tracker := reqCtx.DispatchReservationTracker; tracker != nil {
+		reqCtx.DispatchReservationTracker = nil
+		releaseReservation = func() {
+			tracker.ReleaseDispatch(reqCtx.SchedulingRequest.RequestID)
+		}
+	} else if reservationReleaser, ok := d.admissionController.(dispatchReservationReleaser); ok {
+		releaseReservation = func() {
+			reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+		}
+	}
+	if releaseReservation != nil {
 		defer func() {
-			if reservationPending {
-				reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+			if releaseReservation != nil {
+				releaseReservation()
 			}
 		}()
 	}
@@ -446,9 +454,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	if err != nil {
 		return reqCtx, err
 	}
-	if reservationPending {
-		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
-		reservationPending = false
+	if releaseReservation != nil {
+		releaseReservation()
+		releaseReservation = nil
 	}
 	reachedPreRequest = true
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {

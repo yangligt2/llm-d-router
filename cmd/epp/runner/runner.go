@@ -61,7 +61,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
-	fccontroller "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
 	fceviction "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -228,6 +227,9 @@ type Runner struct {
 	initialStaged             *stagedGeneration
 	initialManaged            map[string]*loader.ManagedPlugin
 	endpointCandidates        contracts.EndpointCandidates
+	resolvedPoolName          string
+	bandControlPlane          *fcregistry.DynamicPriorityBandControlPlane
+	activeFlowControl         *flowControlRuntime
 	activeAdmissionController requestcontrol.AdmissionController
 	activeRequestEvictor      *fceviction.RequestEvictor
 
@@ -575,7 +577,9 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, priorityBandControlPlane, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates)
+	r.resolvedPoolName = gknn.Name
+	r.bandControlPlane = fcregistry.NewDynamicPriorityBandControlPlane()
+	endpointCandidates, admissionController, _, requestEvictor := r.initAdmissionControl(servingCtx, opts, eppConfig, endpointCandidates)
 	r.endpointCandidates = endpointCandidates
 	r.activeAdmissionController = admissionController
 	r.activeRequestEvictor = requestEvictor
@@ -602,7 +606,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 
 	serverRunner := runserver.NewExtProcServerRunner(opts, *gknn, controllerCfg, ds, director,
-		r.parserRegistry, eppConfig.SaturationDetector, priorityBandControlPlane)
+		r.parserRegistry, eppConfig.SaturationDetector, r.bandControlPlane)
 	serverRunner.Responders = r.requestControlConfig.Responders()
 	serverRunner.EvictChannelLookup = evictLookup
 	serverRunner.SnapshotProvider = r.runtimeState
@@ -1253,38 +1257,22 @@ func (r *Runner) initAdmissionControl(
 			nil
 	}
 	setupLog.Info("Initializing Flow Control layer")
-	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, setupLog)
-
-	deps := fccontroller.Deps{
-		Registry:            registry,
-		SaturationDetector:  eppConfig.SaturationDetector,
-		EndpointCandidates:  endpointCandidates,
-		UsageLimitPolicy:    eppConfig.FlowControlConfig.UsageLimitPolicy,
-		BandSelectionPolicy: eppConfig.FlowControlConfig.BandSelectionPolicy,
+	poolName := r.resolvedPoolName
+	if poolName == "" {
+		poolName = opts.PoolName
 	}
-
-	var requestEvictor *fceviction.RequestEvictor
-	if eppConfig.FlowControlConfig.Controller.EnableEviction {
-		var err error
-		requestEvictor, err = buildRequestEvictor()
-		if err != nil {
-			setupLog.Error(err, "Failed to build eviction plumbing; in-flight eviction disabled")
-		} else {
-			deps.InFlightEvictor = requestEvictor
-			grace := deriveEvictionConfirmationGrace(eppConfig.SaturationDetector, opts)
-			eppConfig.FlowControlConfig.Controller.EvictionConfirmationGrace = grace
-			setupLog.Info("In-flight eviction plumbing initialized",
-				"filter", evictfiltering.SheddableFilterType,
-				"ordering", evictordering.PriorityThenTimeOrderingType,
-				"confirmationGrace", grace)
-		}
+	fcRt := newFlowControlRuntime(ctx, poolName, opts, eppConfig, endpointCandidates, r.bandControlPlane)
+	r.activeFlowControl = fcRt
+	if fcRt.evictor != nil {
+		setupLog.Info("In-flight eviction plumbing initialized",
+			"filter", evictfiltering.SheddableFilterType,
+			"ordering", evictordering.PriorityThenTimeOrderingType,
+			"confirmationGrace", eppConfig.FlowControlConfig.Controller.EvictionConfirmationGrace)
 	}
-
-	fc := fccontroller.NewFlowController(ctx, opts.PoolName, eppConfig.FlowControlConfig.Controller, deps)
 	return endpointCandidates,
-		requestcontrol.NewFlowControlAdmissionController(fc, opts.PoolName, endpointCandidates),
-		registry,
-		requestEvictor
+		fcRt.admission,
+		fcRt.registry,
+		fcRt.evictor
 }
 
 const (
@@ -1393,7 +1381,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	}
 	pool := datalayer.NewEndpointPool(namespace, poolName)
 	ds := datastore.NewDatastore(r.servingCtx, epf).WithEndpointPool(pool)
-	objectivePriorities, err := loadObjectivesFile(opts.ObjectivesFile, ds)
+	objMgr, initialObjBytes, objectivePriorities, err := loadInitialObjectives(opts.ObjectivesFile, ds)
 	if err != nil {
 		return fmt.Errorf("failed to load objectives file %q: %w", opts.ObjectivesFile, err)
 	}
@@ -1458,11 +1446,14 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	// Static bands from config apply at registry construction; --objectives-file
 	// bands are provisioned here, before the server starts serving.
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates)
+	r.resolvedPoolName = poolName
+	r.bandControlPlane = fcregistry.NewDynamicPriorityBandControlPlane()
+	endpointCandidates, admissionController, _, requestEvictor := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates)
 	r.endpointCandidates = endpointCandidates
 	r.activeAdmissionController = admissionController
 	r.activeRequestEvictor = requestEvictor
-	provisionObjectiveBands(bandControlPlane, objectivePriorities)
+	provisionObjectiveBands(r.bandControlPlane, objectivePriorities)
+	objMgr.setControlPlane(r.bandControlPlane)
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, poolName)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
@@ -1519,6 +1510,13 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 			return fmt.Errorf("failed to setup configuration file watcher: %w", err)
 		}
 		g.Add("config-watcher", watcher.Start)
+		if objMgr != nil {
+			objWatcher, err := objMgr.buildWatcher(initialObjBytes)
+			if err != nil {
+				return fmt.Errorf("failed to setup objectives file watcher: %w", err)
+			}
+			g.Add("objectives-watcher", objWatcher.Start)
+		}
 	}
 	g.Add("discovery", func(ctx context.Context) error {
 		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))

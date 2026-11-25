@@ -19,6 +19,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -88,11 +89,19 @@ type priorityBandState struct {
 //     other flows.
 //  2. Administrative Path (Topology): Uses mutex-based synchronization (fr.mu) for infrequent operations such as
 //     scaling, configuration updates, or dynamic priority band provisioning.
+type globalConfig struct {
+	maxBytes              uint64
+	maxRequests           uint64
+	flowGCTimeout         time.Duration
+	priorityBandGCTimeout time.Duration
+}
+
 type FlowRegistry struct {
-	// --- Immutable dependencies (set at construction) ---
-	config *Config
-	logger logr.Logger
-	clock  clock.WithTicker
+	// --- Dependencies ---
+	config  *Config
+	globals atomic.Pointer[globalConfig]
+	logger  logr.Logger
+	clock   clock.WithTicker
 
 	// --- Lock-free / Concurrent state (hot path) ---
 
@@ -164,6 +173,12 @@ func NewFlowRegistry(config *Config, logger logr.Logger, opts ...RegistryOption)
 		desiredPriorities:    make(map[int]struct{}),
 		priorityBandUpdateCh: make(chan map[int]struct{}, 1),
 	}
+	fr.globals.Store(&globalConfig{
+		maxBytes:              cfg.MaxBytes,
+		maxRequests:           cfg.MaxRequests,
+		flowGCTimeout:         cfg.FlowGCTimeout,
+		priorityBandGCTimeout: cfg.PriorityBandGCTimeout,
+	})
 	fr.orderedPriorityLevels.Store(&[]int{})
 
 	for _, opt := range opts {
@@ -186,7 +201,7 @@ func NewFlowRegistry(config *Config, logger logr.Logger, opts ...RegistryOption)
 // RunMaintenanceLoop applies priority band updates and runs registry GC until ctx is cancelled.
 // Production uses the Processor loop; this helper supports tests that run without a FlowController.
 func (fr *FlowRegistry) RunMaintenanceLoop(ctx context.Context) {
-	gcTicker := fr.clock.NewTicker(fr.config.FlowGCTimeout)
+	gcTicker := fr.clock.NewTicker(fr.FlowGCTimeout())
 	defer gcTicker.Stop()
 	updateCh := fr.PriorityBandUpdateChannel()
 	for {
@@ -229,7 +244,108 @@ func (fr *FlowRegistry) PriorityBandUpdateChannel() <-chan map[int]struct{} {
 
 // FlowGCTimeout returns the interval between registry garbage collection cycles.
 func (fr *FlowRegistry) FlowGCTimeout() time.Duration {
-	return fr.config.FlowGCTimeout
+	return fr.globals.Load().flowGCTimeout
+}
+
+// UpdateConfig validates and applies a new Config in place while preserving active
+// flow leases, queued requests, and occupancy counters.
+func (fr *FlowRegistry) UpdateConfig(config *Config) error {
+	if config == nil {
+		return errors.New("cannot update FlowRegistry with nil config")
+	}
+	next := config.Clone()
+	if next.DefaultPriorityBand == nil {
+		return errors.New("DefaultPriorityBand is required")
+	}
+	if next.PriorityBands == nil {
+		next.PriorityBands = make(map[int]*PriorityBandConfig)
+	}
+	if _, exists := next.PriorityBands[0]; !exists {
+		zero := *clonePriorityBandConfig(next.DefaultPriorityBand)
+		zero.Priority = 0
+		next.PriorityBands[0] = &zero
+	}
+	if err := next.validate(); err != nil {
+		return fmt.Errorf("invalid registry config: %w", err)
+	}
+
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+
+	fr.globals.Store(&globalConfig{
+		maxBytes:              next.MaxBytes,
+		maxRequests:           next.MaxRequests,
+		flowGCTimeout:         next.FlowGCTimeout,
+		priorityBandGCTimeout: next.PriorityBandGCTimeout,
+	})
+	fr.config.MaxBytes = next.MaxBytes
+	fr.config.MaxRequests = next.MaxRequests
+	fr.config.FlowGCTimeout = next.FlowGCTimeout
+	fr.config.PriorityBandGCTimeout = next.PriorityBandGCTimeout
+	fr.config.DefaultPriorityBand = next.DefaultPriorityBand
+	fr.config.DefaultNegativePriorityBand = next.DefaultNegativePriorityBand
+
+	newInitial := make(map[int]struct{}, len(next.PriorityBands))
+	for prio, newBandCfg := range next.PriorityBands {
+		newInitial[prio] = struct{}{}
+		fr.config.PriorityBands[prio] = newBandCfg
+		if val, ok := fr.priorityBands.Load(prio); ok {
+			val.(*priorityBand).updateConfigLocked(newBandCfg)
+		} else {
+			fr.initPriorityBand(newBandCfg)
+		}
+	}
+	fr.initialPriorities = newInitial
+
+	existingPriorities := make([]int, 0, len(fr.config.PriorityBands))
+	for prio := range fr.config.PriorityBands {
+		if _, inStatic := next.PriorityBands[prio]; !inStatic {
+			existingPriorities = append(existingPriorities, prio)
+		}
+	}
+	for _, prio := range existingPriorities {
+		template := next.DefaultPriorityBand
+		if prio < 0 && next.DefaultNegativePriorityBand != nil {
+			template = next.DefaultNegativePriorityBand
+		}
+		updatedTemplate := *clonePriorityBandConfig(template)
+		updatedTemplate.Priority = prio
+
+		val, hasBand := fr.priorityBands.Load(prio)
+		var band *priorityBand
+		if hasBand {
+			band = val.(*priorityBand)
+		}
+
+		if fr.isBandProtectedLocked(prio) {
+			fr.config.PriorityBands[prio] = &updatedTemplate
+			if band != nil {
+				band.updateConfigLocked(&updatedTemplate)
+			}
+			continue
+		}
+
+		bandHasQueues := band != nil && len(band.queues) > 0
+		if !bandHasQueues && fr.isPriorityBandIdle(prio) {
+			if stateVal, ok := fr.priorityBandStates.Load(prio); ok && stateVal.(*priorityBandState).isActive() {
+				fr.config.PriorityBands[prio] = &updatedTemplate
+				if band != nil {
+					band.updateConfigLocked(&updatedTemplate)
+				}
+				continue
+			}
+			fr.priorityBandStates.Delete(prio)
+			fr.cleanupPriorityBandResourcesLocked(prio)
+			continue
+		}
+
+		fr.config.PriorityBands[prio] = &updatedTemplate
+		if band != nil {
+			band.updateConfigLocked(&updatedTemplate)
+		}
+		fr.priorityBandStates.LoadOrStore(prio, &priorityBandState{priority: prio})
+	}
+	return nil
 }
 
 // ApplyDesiredPriorities provisions missing priority bands and removes idle bands no longer desired.
@@ -430,21 +546,28 @@ func (fr *FlowRegistry) CapacitySnapshot(priority int) (contracts.CapacitySnapsh
 			priority, contracts.ErrPriorityBandNotFound)
 	}
 	band := val.(*priorityBand)
+	bandCfg := band.snap.Load().config
 	return contracts.CapacitySnapshot{
-		Band:               band.capacityDimension(),
+		Band: contracts.CapacityDimension{
+			Len:              clamp.Uint64(band.stats.len.Load()),
+			ByteSize:         clamp.Uint64(band.stats.byteSize.Load()),
+			CapacityRequests: bandCfg.MaxRequests,
+			CapacityBytes:    bandCfg.MaxBytes,
+		},
 		Global:             fr.globalCapacityDimension(),
-		MaxBytesPerFlow:    band.config.MaxBytesPerFlow,
-		MaxRequestsPerFlow: band.config.MaxRequestsPerFlow,
+		MaxBytesPerFlow:    bandCfg.MaxBytesPerFlow,
+		MaxRequestsPerFlow: bandCfg.MaxRequestsPerFlow,
 	}, nil
 }
 
 // globalCapacityDimension returns the registry-wide occupancy against the configured global limits.
 func (fr *FlowRegistry) globalCapacityDimension() contracts.CapacityDimension {
+	globals := fr.globals.Load()
 	return contracts.CapacityDimension{
 		Len:              clamp.Uint64(fr.totals.len.Load()),
 		ByteSize:         clamp.Uint64(fr.totals.byteSize.Load()),
-		CapacityRequests: fr.config.MaxRequests,
-		CapacityBytes:    fr.config.MaxBytes,
+		CapacityRequests: globals.maxRequests,
+		CapacityBytes:    globals.maxBytes,
 	}
 }
 
@@ -475,7 +598,7 @@ func (fr *FlowRegistry) Stats() AggregateStats {
 func (fr *FlowRegistry) gcFlows() {
 	deletedFlows := collectLeasedResources[flowcontrol.FlowKey, *flowState](
 		&fr.flowStates,
-		fr.config.FlowGCTimeout,
+		fr.globals.Load().flowGCTimeout,
 		fr.clock,
 	)
 
@@ -523,7 +646,7 @@ func (fr *FlowRegistry) cleanupFlowResources(keys []flowcontrol.FlowKey) {
 func (fr *FlowRegistry) gcPriorityBands() {
 	deletedBands := collectLeasedResources[int, *priorityBandState](
 		&fr.priorityBandStates,
-		fr.config.PriorityBandGCTimeout,
+		fr.globals.Load().priorityBandGCTimeout,
 		fr.clock,
 	)
 
@@ -568,6 +691,12 @@ func (fr *FlowRegistry) cleanupPriorityBandResourcesLocked(priority int) {
 	// Copy-on-write: the published slice is shared with lock-free readers and must not be mutated.
 	updated := slices.DeleteFunc(slices.Clone(*fr.orderedPriorityLevels.Load()), func(p int) bool { return p == priority })
 	fr.orderedPriorityLevels.Store(&updated)
+
+	prioLabel := strconv.Itoa(priority)
+	go func() {
+		defer utilruntime.HandleCrashWithLogger(fr.logger)
+		metrics.DeleteFlowControlPriorityBandSeries(prioLabel)
+	}()
 
 	fr.logger.V(logging.DEFAULT).Info("Successfully deleted priority band", "priority", priority)
 }

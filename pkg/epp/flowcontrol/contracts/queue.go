@@ -49,4 +49,8 @@ type SafeQueue interface {
 	// Drain atomically removes all items from the queue and returns them in a slice.
 	// The handle for all removed items MUST be invalidated. The queue MUST be empty after this operation.
 	Drain() (drainedItems []flowcontrol.QueueItemAccessor)
+
+	// SetOrderingPolicy atomically replaces the queue's OrderingPolicy and re-establishes
+	// ordering over any items currently in the queue while keeping existing handles valid.
+	SetOrderingPolicy(policy flowcontrol.OrderingPolicy)
 }
